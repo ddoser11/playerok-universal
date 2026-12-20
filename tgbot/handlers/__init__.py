@@ -1,6 +1,7 @@
 from aiogram import Router
 
 from .commands import router as commands_router
+from .stars import router as stars_router
 
 from .states_actions import router as states_actions_router
 from .states_system import router as states_system_router
@@ -19,6 +20,7 @@ from .states_pages import router as states_pages_router
 router = Router()
 router.include_routers(
     commands_router,
+    stars_router,
     states_actions_router,
     states_system_router,
     states_settings_router,

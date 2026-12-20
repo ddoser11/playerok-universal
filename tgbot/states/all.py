@@ -1,6 +1,14 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
+class StarsStates(StatesGroup):
+    key = State()
+    link = State()
+    quantity = State()
+    confirm = State()
+    message = State()
+
+
 class PageStates(StatesGroup):
     waiting_for_page = State()
 

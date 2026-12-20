@@ -73,6 +73,7 @@ from .msg_types import (
     msg_deal,
     msg_chat
 )
+from .fazer_stars import FazerStars
 
 
 logger = getLogger("universal.playerok")
@@ -99,6 +100,7 @@ class PlayerokBot:
         self.messages = sett.get("messages")
         self.custom_commands = sett.get("custom_commands")
         self.auto_deliveries = sett.get("auto_deliveries")
+        self.fazer_stars = FazerStars()
         self.auto_restore_items = sett.get("auto_restore_items")
         self.auto_complete_deals = sett.get("auto_complete_deals")
         self.auto_bump_items = sett.get("auto_bump_items")
@@ -822,6 +824,7 @@ class PlayerokBot:
                     self.recreated_items.add(item.id)
                     replaced = (True, self.consume_item_data(*prepared[:2])) if prepared else None
 
+                    self.fazer_stars.rebind(item.id, new_item)
                     rebound = rebind_item(item.id, {
                         "id": new_item.id,
                         "slug": new_item.slug or item.slug,
@@ -1399,6 +1402,11 @@ class PlayerokBot:
             ))
             self.initialized_users.append(event.deal.user.id)
                 
+        stars_binding = self.fazer_stars.binding(event.deal.item)
+        if stars_binding:
+            self.fazer_stars.enqueue(self, event.deal, event.chat.id, *stars_binding)
+            return
+
         for i, auto_delivery in enumerate(list(self.auto_deliveries)):
             if not item_matches_binding(event.deal.item, auto_delivery):
                 continue
@@ -1591,6 +1599,7 @@ class PlayerokBot:
         if PlayerokBot._on_deal_status_changed not in get_playerok_event_handlers()[EventTypes.DEAL_STATUS_CHANGED]:
             add_playerok_event_handler(EventTypes.DEAL_STATUS_CHANGED, PlayerokBot._on_deal_status_changed, 0)
 
+        self.fazer_stars.start(self)
         if not await self._start_v2_engine():
             async def listener_loop():
                 listener = EventListener(self.account)

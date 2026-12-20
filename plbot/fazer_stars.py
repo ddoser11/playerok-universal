@@ -1,0 +1,287 @@
+import json
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime
+from logging import getLogger
+from pathlib import Path
+from threading import Thread
+
+import requests
+
+from playerokapi.enums import ItemDealDirections, ItemDealStatuses
+
+
+logger = getLogger("universal.fazer_stars")
+API_URL = "https://api.fzr.cards/api/v2"
+USERNAME_FIELD_ID = "1f08f3fc-591e-6570-1108-e98baa64df0c"
+USERNAME_PATTERN = re.compile(r"@?[A-Za-z][A-Za-z0-9_]{3,31}")
+ORDER_ID_PATTERN = re.compile(r"ord-[0-9]+")
+DEFAULT_MESSAGE = "Отправлено {quantity} Telegram Stars. Проверьте баланс звёзд в Telegram."
+
+
+class FazerStars:
+    def __init__(self):
+        self.lots = json.loads(os.getenv("FAZER_STARS_LOTS", "{}"))
+        if not isinstance(self.lots, dict) or any(
+            not lot or type(quantity) is not int or not 50 <= quantity <= 100_000
+            for lot, quantity in self.lots.items()
+        ):
+            raise ValueError("FAZER_STARS_LOTS должен содержать пары ID или slug лота и количества звёзд")
+        self.env_key = os.getenv("FAZER_API_KEY", "").strip()
+        self.path = Path("bot_data/fazer_stars.sqlite3")
+        self.worker = None
+
+    def start(self, bot):
+        if self.worker is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch(mode=0o600, exist_ok=True)
+        self.path.chmod(0o600)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS lots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT UNIQUE NOT NULL,
+                    slug TEXT, name TEXT NOT NULL, quantity INTEGER NOT NULL, since REAL NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS orders (
+                    deal_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, quantity INTEGER NOT NULL,
+                    state TEXT NOT NULL, order_id TEXT, updated_at REAL NOT NULL
+                )
+            """)
+            db.execute("CREATE TABLE IF NOT EXISTS activation (id INTEGER PRIMARY KEY, since REAL NOT NULL)")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
+            if "lot_id" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN lot_id INTEGER")
+            if "reason" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN reason TEXT")
+            db.execute("INSERT OR IGNORE INTO activation VALUES (1, ?)", (time.time(),))
+            self.enabled_at = db.execute("SELECT since FROM activation WHERE id = 1").fetchone()[0]
+            db.execute("INSERT OR IGNORE INTO settings VALUES ('enabled', ?)", ("1" if self.lots else "0",))
+        self.worker = Thread(target=self._run, args=(bot,), daemon=True, name="fazer-stars")
+        self.worker.start()
+
+    def setting(self, key, default=""):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else default
+
+    @property
+    def api_key(self):
+        return self.env_key or self.setting("api_key")
+
+    @property
+    def enabled(self):
+        return self.setting("enabled") == "1"
+
+    def configure(self, key, value):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if key == "api_key":
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM orders WHERE state IN ('queued','submitting','pending') LIMIT 1").fetchone():
+                    raise ValueError("Дождись завершения текущих заказов перед заменой ключа.")
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+            if key == "enabled" and value == "1":
+                self.enabled_at = time.time()
+                db.execute("UPDATE activation SET since = ?", (self.enabled_at,))
+
+    def list_lots(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT id, name, quantity FROM lots ORDER BY id").fetchall()
+
+    def save_lot(self, item, quantity):
+        if not 50 <= quantity <= 100_000:
+            raise ValueError("Укажи от 50 до 100 000 звёзд")
+        if item["id"] in self.lots or item["slug"] in self.lots:
+            raise ValueError("Лот уже задан в FAZER_STARS_LOTS на сервере")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                INSERT INTO lots (item_id, slug, name, quantity, since) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET slug=excluded.slug, name=excluded.name,
+                    quantity=excluded.quantity, since=excluded.since
+            """, (item["id"], item["slug"], item["name"], quantity, time.time()))
+
+    def remove_lot(self, row_id):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM lots WHERE id = ?", (row_id,))
+
+    def rebind(self, old_id, item):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE lots SET item_id=?, slug=?, name=? WHERE item_id=?",
+                       (item.id, item.slug, item.name or item.id, old_id))
+
+    def history(self, errors=False):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""
+                SELECT deal_id, quantity, state, order_id, reason FROM orders
+                WHERE ? = 0 OR state = 'review' ORDER BY updated_at DESC LIMIT 10
+            """, (errors,)).fetchall()
+
+    def binding(self, item):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT quantity, since, id FROM lots WHERE item_id=?", (item.id,)).fetchone()
+        if row:
+            return row
+        quantity = self.lots.get(item.id) or self.lots.get(getattr(item, "slug", None))
+        return (quantity, self.enabled_at, None) if quantity else None
+
+    def enqueue(self, bot, deal, chat_id, quantity, since, lot_id):
+        if not self.enabled or not self.api_key:
+            self._notify(bot, deal.id, "автовыдача отключена или нет ключа, обработай вручную")
+            return
+        if deal.status is not ItemDealStatuses.PAID:
+            return
+        try:
+            created_at = datetime.fromisoformat(deal.created_at)
+            if created_at.tzinfo is None or created_at.timestamp() < max(self.enabled_at, since):
+                self._notify(bot, deal.id, "сделка создана до подключения автовыдачи, проверь вручную")
+                return
+        except (TypeError, ValueError):
+            self._notify(bot, deal.id, "не удалось проверить время создания сделки")
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT OR IGNORE INTO orders (deal_id, chat_id, quantity, state, updated_at, lot_id) "
+                "VALUES (?, ?, ?, 'queued', ?, ?)",
+                (deal.id, chat_id, quantity, time.time(), lot_id),
+            )
+
+    def _set_state(self, deal_id, state, order_id=None, reason=None):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "UPDATE orders SET state = ?, order_id = COALESCE(?, order_id), updated_at = ?, reason = ? WHERE deal_id = ?",
+                (state, order_id, time.time(), reason, deal_id),
+            )
+
+    def _notify(self, bot, deal_id, reason):
+        message = f"FazerCards · сделка {deal_id}: {reason}"
+        logger.warning(message)
+        try:
+            bot.log_to_tg(message)
+        except Exception:
+            logger.warning("FazerCards: уведомление в Telegram недоступно")
+
+    def _review(self, bot, deal_id, reason):
+        self._set_state(deal_id, "review", reason=reason)
+        self._notify(bot, deal_id, reason)
+
+    def balance(self, key=None):
+        result = self._request("GET", "/balance", key=key)
+        return f"{result['balance']} {result.get('currency', 'USD')}"
+
+    def _request(self, method, path, *, deal_id=None, payload=None, key=None):
+        headers = {"X-API-Key": key or self.api_key}
+        if deal_id:
+            headers["Idempotency-Key"] = f"playerok-stars-{deal_id}"
+        response = requests.request(
+            method, API_URL + path, headers=headers, json=payload,
+            timeout=(5, 15), allow_redirects=False,
+        )
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"HTTP {response.status_code}")
+        result = response.json()
+        if result.get("ok") is not True:
+            raise ValueError("API не подтвердил запрос")
+        return result if path == "/balance" else result["order"]
+
+    def _record_order(self, bot, deal_id, order_id, status):
+        if status == "completed":
+            self._set_state(deal_id, "delivered", order_id)
+        elif status in ("created", "processing"):
+            self._set_state(deal_id, "pending", order_id)
+        else:
+            reason = f"заказ {order_id} требует проверки в кабинете FazerCards"
+            self._set_state(deal_id, "review", order_id, reason)
+            self._notify(bot, deal_id, reason)
+
+    def _submit(self, bot, deal_id, quantity, lot_id):
+        deal = bot.account.get_deal(deal_id)
+        if not deal or deal.status is not ItemDealStatuses.PAID or deal.direction is not ItemDealDirections.OUT or deal.has_problem:
+            self._review(bot, deal_id, "сделка больше не подходит для автовыдачи")
+            return
+        # При пересоздании объявления ID товара меняется, ID привязки сохраняется.
+        if lot_id is None:
+            binding = self.binding(deal.item)
+            valid = binding and binding[0] == quantity
+        else:
+            with closing(sqlite3.connect(self.path)) as db:
+                valid = db.execute("SELECT 1 FROM lots WHERE id=? AND quantity=?", (lot_id, quantity)).fetchone()
+        if not self.enabled or not valid:
+            self._review(bot, deal_id, "выдача приостановлена или привязка изменена, проверь заказ вручную")
+            return
+        fields = [field for field in (deal.obtaining_fields or []) if field and field.id == USERNAME_FIELD_ID]
+        username = (fields[0].value or "").strip() if len(fields) == 1 else ""
+        if not USERNAME_PATTERN.fullmatch(username):
+            self._review(bot, deal_id, "у покупателя отсутствует корректный @username в поле «Получение»")
+            return
+        self._set_state(deal_id, "submitting")
+        try:
+            order = self._request(
+                "POST", "/telegram/stars/buy", deal_id=deal_id,
+                payload={"telegram_username": "@" + username.lstrip("@"), "quantity": quantity},
+            )
+            order_id = order.get("id")
+            if not isinstance(order_id, str) or not ORDER_ID_PATTERN.fullmatch(order_id):
+                raise ValueError("нет ID заказа")
+        except (requests.RequestException, ValueError, KeyError, AttributeError) as error:
+            detail = str(error) if type(error) is ValueError and str(error).startswith("HTTP ") else type(error).__name__
+            self._review(bot, deal_id, f"не удалось подтвердить создание заказа ({detail}), сверь его в FazerCards перед повтором")
+            return
+        self._record_order(bot, deal_id, order_id, order.get("status"))
+
+    def _finish(self, bot, deal_id, chat_id, quantity):
+        deal = bot.account.get_deal(deal_id)
+        if not deal or deal.has_problem or deal.status not in (ItemDealStatuses.PAID, ItemDealStatuses.SENT):
+            self._review(bot, deal_id, "звёзды доставлены, проверь статус сделки на Playerok")
+            return
+        if deal.status is ItemDealStatuses.PAID:
+            updated = bot.account.update_deal(deal_id, ItemDealStatuses.SENT)
+            if not updated or updated.status is not ItemDealStatuses.SENT:
+                raise RuntimeError("Playerok не подтвердил отправку")
+        self._set_state(deal_id, "done")
+        logger.info("FazerCards: сделка %s, отправлено звёзд: %s", deal_id, quantity)
+        bot.send_message(
+            chat_id,
+            self.setting("message", DEFAULT_MESSAGE).replace("{quantity}", str(quantity)),
+            max_attempts=1,
+        )
+
+    def _process_orders(self, bot):
+        with closing(sqlite3.connect(self.path)) as db:
+            orders = db.execute("""
+                SELECT deal_id, chat_id, quantity, state, order_id, lot_id FROM orders
+                WHERE state IN ('queued', 'submitting', 'pending', 'delivered')
+                ORDER BY updated_at LIMIT 12
+            """).fetchall()
+        for deal_id, chat_id, quantity, state, order_id, lot_id in orders:
+            try:
+                if state == "submitting":
+                    self._review(bot, deal_id, "отправка запроса прервалась, проверь заказ в FazerCards")
+                elif state == "delivered":
+                    self._finish(bot, deal_id, chat_id, quantity)
+                elif not self.api_key:
+                    self._review(bot, deal_id, "не задан FAZER_API_KEY")
+                elif state == "queued":
+                    self._submit(bot, deal_id, quantity, lot_id)
+                elif state == "pending":
+                    order = self._request("GET", f"/orders/{order_id}")
+                    if order.get("id") != order_id:
+                        raise ValueError("FazerCards вернул другой заказ")
+                    self._record_order(bot, deal_id, order_id, order.get("status"))
+            except Exception as error:
+                logger.warning("FazerCards: проверка сделки %s отложена (%s)", deal_id, type(error).__name__)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("UPDATE orders SET updated_at = ? WHERE deal_id = ?", (time.time(), deal_id))
+
+    def _run(self, bot):
+        while True:
+            try:
+                self._process_orders(bot)
+            except sqlite3.Error:
+                logger.exception("FazerCards: не удалось прочитать очередь")
+            time.sleep(15)

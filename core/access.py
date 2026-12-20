@@ -126,7 +126,7 @@ def _owner_only_rules() -> tuple[set, tuple, set]:
         )) + tuple(
             f"{cls.__prefix__}:{to}:" for cls in (calls.PageEnter, calls.PageBack)
             for to in ("signed_users", "signed_chats", "modules", "bank_cards", "sbp_banks")
-        ) + ("modimp_", "setup_")
+        ) + ("modimp_", "setup_", "stars:")
         st = {
             states.SystemStates.waiting_for_access_confirm, states.SystemStates.waiting_for_signed_user_id,
             states.SystemStates.waiting_for_shared_user,
@@ -140,7 +140,10 @@ def _owner_only_rules() -> tuple[set, tuple, set]:
             states.SettingsStates.waiting_for_logs_max_file_size,
             states.SettingsStates.waiting_for_module_file, states.SettingsStates.waiting_for_config_file
         }
-        _owner_only = (exact, prefixes, {s.state for s in st} | set(states.SetupStates.__all_states_names__))
+        owner_states = {s.state for s in st}
+        owner_states.update(states.SetupStates.__all_states_names__)
+        owner_states.update(states.StarsStates.__all_states_names__)
+        _owner_only = (exact, prefixes, owner_states)
     return _owner_only
 
 
