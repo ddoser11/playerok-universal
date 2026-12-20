@@ -119,7 +119,7 @@ async def navigate(callback: CallbackQuery, state: FSMContext):
         return await show(callback, state, "Отправь ссылку на своё объявление Playerok.")
     elif action == "lots":
         return await lots(callback, state, int(args[0]) if args and args[0].isdigit() else 0)
-    elif action in ("lot", "remove"):
+    elif action in ("lot", "remove", "name_on", "name_off"):
         item = next((row for row in stars.list_lots() if args == [str(row[0])]), None)
         if not item:
             return await home(callback, state, "Привязка уже удалена.")
@@ -127,7 +127,14 @@ async def navigate(callback: CallbackQuery, state: FSMContext):
         if action == "remove":
             stars.remove_lot(row_id)
             return await home(callback, state, "Привязка удалена. Для новых продаж действуют обычные правила бота.")
-        return await show(callback, state, f"<b>{escape(name)}</b>\n{qty} ⭐ за покупку", [
+        enabled = stars.name_matching(row_id, {"name_on": True, "name_off": False}.get(action))
+        text = (f"<b>{escape(name)}</b>\n{qty} ⭐ за покупку\n\n"
+                "Если Playerok меняет ID и ссылку, включи поиск по названию. "
+                "Тогда любая новая продажа с этим полным названием и полем @username "
+                "может списать средства за этот пакет. Используй уникальное название.")
+        return await show(callback, state, text, [
+            [button("Отключить поиск по названию", f"name_off:{row_id}") if enabled else
+             button("Включить поиск по названию", f"name_on:{row_id}")],
             [button("Отвязать от Stars", f"remove:{row_id}")], [button("⬅️ Назад", "lots")],
         ])
     elif action in ("history", "errors"):

@@ -848,6 +848,7 @@ class PlayerokBot:
                     new_item, pr_status = self.publish_restored_item(
                         item.id, item.raw_price, is_premium, name_frmtd
                     )
+                    self.fazer_stars.rebind(item.id, new_item)
 
                 status_frmtd = "премиум" if pr_status.type is PriorityTypes.PREMIUM else "бесплатный"
                 action_frmtd = "пересоздан" if recreate else "восстановлен"
@@ -1364,6 +1365,7 @@ class PlayerokBot:
 
         blacklist_entry = get_blacklist_entry(self.deal_username(event))
         if blacklist_entry:
+            logger.info("FazerCards: сделка %s пропущена, покупатель в чёрном списке", event.deal.id)
             return self.handle_blacklisted_deal(event, blacklist_entry)
 
         if (
@@ -1402,9 +1404,7 @@ class PlayerokBot:
             ))
             self.initialized_users.append(event.deal.user.id)
                 
-        stars_binding = self.fazer_stars.binding(event.deal.item)
-        if stars_binding:
-            self.fazer_stars.enqueue(self, event.deal, event.chat.id, *stars_binding)
+        if self.fazer_stars.handle_sale(self, event.deal, event.chat.id):
             return
 
         for i, auto_delivery in enumerate(list(self.auto_deliveries)):

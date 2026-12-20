@@ -22,6 +22,10 @@ ORDER_ID_PATTERN = re.compile(r"ord-[0-9]+")
 DEFAULT_MESSAGE = "Отправлено {quantity} Telegram Stars. Проверьте баланс звёзд в Telegram."
 
 
+class AmbiguousLot(Exception):
+    """Несколько привязок подходят к одной продаже."""
+
+
 class FazerStars:
     def __init__(self):
         self.lots = json.loads(os.getenv("FAZER_STARS_LOTS", "{}"))
@@ -54,12 +58,16 @@ class FazerStars:
                     state TEXT NOT NULL, order_id TEXT, updated_at REAL NOT NULL
                 )
             """)
+            if "name_since" not in {row[1] for row in db.execute("PRAGMA table_info(lots)")}:
+                db.execute("ALTER TABLE lots ADD COLUMN name_since REAL")
             db.execute("CREATE TABLE IF NOT EXISTS activation (id INTEGER PRIMARY KEY, since REAL NOT NULL)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
             if "lot_id" not in columns:
                 db.execute("ALTER TABLE orders ADD COLUMN lot_id INTEGER")
             if "reason" not in columns:
                 db.execute("ALTER TABLE orders ADD COLUMN reason TEXT")
+            if "matched_name" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN matched_name TEXT")
             db.execute("INSERT OR IGNORE INTO activation VALUES (1, ?)", (time.time(),))
             self.enabled_at = db.execute("SELECT since FROM activation WHERE id = 1").fetchone()[0]
             db.execute("INSERT OR IGNORE INTO settings VALUES ('enabled', ?)", ("1" if self.lots else "0",))
@@ -110,10 +118,24 @@ class FazerStars:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM lots WHERE id = ?", (row_id,))
 
-    def rebind(self, old_id, item):
+    def name_matching(self, row_id, enabled=None):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE lots SET item_id=?, slug=?, name=? WHERE item_id=?",
-                       (item.id, item.slug, item.name or item.id, old_id))
+            if enabled is not None:
+                db.execute("UPDATE lots SET name_since=? WHERE id=?", (time.time() if enabled else None, row_id))
+            return bool(db.execute("SELECT 1 FROM lots WHERE id=? AND name_since IS NOT NULL", (row_id,)).fetchone())
+
+    def rebind(self, old_id, item):
+        if not old_id or not item.id or old_id == item.id:
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            changed = db.execute(
+                "UPDATE OR IGNORE lots SET item_id=?, slug=?, name=? WHERE item_id=?",
+                (item.id, item.slug, item.name or item.id, old_id),
+            ).rowcount
+            if not changed and db.execute("SELECT 1 FROM lots WHERE item_id=?", (old_id,)).fetchone():
+                logger.warning("FazerCards: у нового лота %s уже есть привязка, проверь лот %s", item.id, old_id)
+        if changed:
+            logger.info("FazerCards: привязка перенесена с %s на %s", old_id, item.id)
 
     def history(self, errors=False):
         with closing(sqlite3.connect(self.path)) as db:
@@ -123,18 +145,53 @@ class FazerStars:
             """, (errors,)).fetchall()
 
     def binding(self, item):
+        slug = getattr(item, "slug", None)
+        name = " ".join((getattr(item, "name", None) or "").split())
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT quantity, since, id FROM lots WHERE item_id=?", (item.id,)).fetchone()
-        if row:
-            return row
-        quantity = self.lots.get(item.id) or self.lots.get(getattr(item, "slug", None))
-        return (quantity, self.enabled_at, None) if quantity else None
+            if row:
+                return row
+            quantity = self.lots.get(item.id) or self.lots.get(slug)
+            if quantity:
+                return quantity, self.enabled_at, None
+            if slug:
+                rows = db.execute("SELECT quantity, since, id FROM lots WHERE slug=?", (slug,)).fetchall()
+                if len(rows) > 1:
+                    raise AmbiguousLot
+                if rows:
+                    return rows[0]
+            if name:
+                matches = [
+                    row for row in db.execute("SELECT quantity, since, id, name_since, name FROM lots")
+                    if " ".join(row[4].split()) == name
+                ]
+                if any(row[3] is not None for row in matches):
+                    if len(matches) != 1:
+                        raise AmbiguousLot
+                    quantity, since, row_id, name_since, _ = matches[0]
+                    logger.info("FazerCards: товар %s найден по полному названию, привязка %s", item.id, row_id)
+                    return quantity, max(since, name_since), row_id, name
+        return None
 
-    def enqueue(self, bot, deal, chat_id, quantity, since, lot_id):
+    def handle_sale(self, bot, deal, chat_id):
+        try:
+            match = self.binding(deal.item)
+        except AmbiguousLot:
+            self._notify(bot, deal.id, "подходит несколько привязок Stars, проверь сделку вручную")
+            return True
+        if match:
+            self.enqueue(bot, deal, chat_id, *match)
+            return True
+        if self.enabled:
+            logger.info("FazerCards: сделка %s, нет привязки для ID товара %s", deal.id, deal.item.id)
+        return False
+
+    def enqueue(self, bot, deal, chat_id, quantity, since, lot_id, matched_name=None):
         if not self.enabled or not self.api_key:
             self._notify(bot, deal.id, "автовыдача отключена или нет ключа, обработай вручную")
             return
         if deal.status is not ItemDealStatuses.PAID:
+            logger.warning("FazerCards: сделка %s пропущена, статус %s", deal.id, deal.status)
             return
         try:
             created_at = datetime.fromisoformat(deal.created_at)
@@ -145,11 +202,12 @@ class FazerStars:
             self._notify(bot, deal.id, "не удалось проверить время создания сделки")
             return
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(
-                "INSERT OR IGNORE INTO orders (deal_id, chat_id, quantity, state, updated_at, lot_id) "
-                "VALUES (?, ?, ?, 'queued', ?, ?)",
-                (deal.id, chat_id, quantity, time.time(), lot_id),
-            )
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO orders (deal_id, chat_id, quantity, state, updated_at, lot_id, matched_name) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+                (deal.id, chat_id, quantity, time.time(), lot_id, matched_name),
+            ).rowcount
+        logger.info("FazerCards: сделка %s, %s", deal.id, "добавлена в очередь" if inserted else "уже в базе")
 
     def _set_state(self, deal_id, state, order_id=None, reason=None):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -199,15 +257,20 @@ class FazerStars:
             self._set_state(deal_id, "review", order_id, reason)
             self._notify(bot, deal_id, reason)
 
-    def _submit(self, bot, deal_id, quantity, lot_id):
+    def _submit(self, bot, deal_id, quantity, lot_id, matched_name):
         deal = bot.account.get_deal(deal_id)
         if not deal or deal.status is not ItemDealStatuses.PAID or deal.direction is not ItemDealDirections.OUT or deal.has_problem:
             self._review(bot, deal_id, "сделка больше не подходит для автовыдачи")
             return
         # При пересоздании объявления ID товара меняется, ID привязки сохраняется.
-        if lot_id is None:
-            binding = self.binding(deal.item)
-            valid = binding and binding[0] == quantity
+        if lot_id is None or matched_name:
+            try:
+                binding = self.binding(deal.item) if deal.item else None
+            except AmbiguousLot:
+                binding = None
+            valid = binding and binding[0] == quantity and binding[2] == lot_id
+            if matched_name and valid:
+                valid = " ".join((deal.item.name or "").split()) == matched_name
         else:
             with closing(sqlite3.connect(self.path)) as db:
                 valid = db.execute("SELECT 1 FROM lots WHERE id=? AND quantity=?", (lot_id, quantity)).fetchone()
@@ -254,11 +317,11 @@ class FazerStars:
     def _process_orders(self, bot):
         with closing(sqlite3.connect(self.path)) as db:
             orders = db.execute("""
-                SELECT deal_id, chat_id, quantity, state, order_id, lot_id FROM orders
+                SELECT deal_id, chat_id, quantity, state, order_id, lot_id, matched_name FROM orders
                 WHERE state IN ('queued', 'submitting', 'pending', 'delivered')
                 ORDER BY updated_at LIMIT 12
             """).fetchall()
-        for deal_id, chat_id, quantity, state, order_id, lot_id in orders:
+        for deal_id, chat_id, quantity, state, order_id, lot_id, matched_name in orders:
             try:
                 if state == "submitting":
                     self._review(bot, deal_id, "отправка запроса прервалась, проверь заказ в FazerCards")
@@ -267,7 +330,7 @@ class FazerStars:
                 elif not self.api_key:
                     self._review(bot, deal_id, "не задан FAZER_API_KEY")
                 elif state == "queued":
-                    self._submit(bot, deal_id, quantity, lot_id)
+                    self._submit(bot, deal_id, quantity, lot_id, matched_name)
                 elif state == "pending":
                     order = self._request("GET", f"/orders/{order_id}")
                     if order.get("id") != order_id:
