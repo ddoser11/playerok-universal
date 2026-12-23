@@ -40,6 +40,7 @@ class PubgTests(unittest.TestCase):
         self.enterContext(patch("core.fulfillment.has_piece", return_value=False))
         self.enterContext(patch.dict("os.environ", {"PUBG_PLAYEROK_FIELD_ID": ""}))
         self.api = self.enterContext(patch("modules.fazer_pubg.service.Provider")).return_value
+        self.api.account_tag = "test-account"
         self.api.buy.side_effect = lambda cfg, uid, size, idem: {"id": idem, "status": "completed"}
         pubg.initialize()
         self.now = datetime.now(timezone.utc)
@@ -183,15 +184,106 @@ class PubgTests(unittest.TestCase):
         self.assertGreater(self.job()["due"], self.now.timestamp())
         self.bot.send_message.assert_called_once()
 
-    def test_lost_payment_response(self):
-        self.api.buy.side_effect = requests.Timeout()
+    def due_now(self):
+        with pubg.db() as db:
+            db.execute("UPDATE jobs SET due=0")
+            db.execute("UPDATE parts SET due=0")
+
+    def test_only_lost_part_replayed_after_restart(self):
+        calls = []
+
+        def lost(cfg, uid, size, idem):
+            if idem.endswith("-2"):
+                calls.append((cfg, uid, size, idem))
+                if len(calls) == 1:
+                    raise requests.ReadTimeout()
+            return {"id": idem, "status": "completed"}
+
+        self.api.buy.side_effect = lost
         self.begin("5123456789")
         pubg.initialize()
         self.tick()
+        self.assertEqual(self.api.buy.call_count, 3)
+        self.assertEqual([p["state"] for p in pubg.parts("deal")], ["done", "retry", "done"])
+        report = telegram.details("deal")
+        self.assertIn("120/180 UC", report)
+        self.assertIn("№2 · 60 UC · ожидает повтора", report)
+        self.assertIn("ReadTimeout", report)
+        self.assertNotIn("5123456789", report)
+        self.due_now()
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+        self.assertEqual(self.api.buy.call_count, 4)
+        self.assertEqual(calls[0], calls[1])
+        self.bot.sync_client.update_deal.assert_called_once()
+
+    def test_lost_payment_response(self):
+        self.api.buy.side_effect = requests.Timeout()
         self.begin("5123456789")
+        for _ in range(5):
+            self.due_now()
+            self.tick()
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.api.buy.call_count, 15)
+        self.assertIn("Timeout", self.job()["reason"])
+        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_refund_blocks_replay(self):
+        self.api.buy.side_effect = requests.ReadTimeout()
+        self.begin("5123456789")
+        self.deal.status = DealStatus.ROLLED_BACK
+        self.due_now()
+        self.tick()
         self.assertEqual(self.job()["state"], "manual")
         self.assertEqual(self.api.buy.call_count, 3)
-        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_different_api_key(self):
+        self.api.buy.side_effect = requests.ReadTimeout()
+        self.begin("5123456789")
+        self.api.account_tag = "changed"
+        self.due_now()
+        self.tick()
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.api.buy.call_count, 3)
+
+    def test_expired_replay(self):
+        self.api.buy.side_effect = requests.Timeout()
+        self.begin("5123456789")
+        with pubg.db() as db:
+            db.execute("UPDATE parts SET started=0, due=0")
+        self.tick()
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.api.buy.call_count, 3)
+
+    def test_poll_timeout_does_not_repeat_purchase_or_block_other_parts(self):
+        self.api.buy.side_effect = lambda cfg, uid, size, idem: {"id": idem, "status": "processing"}
+        self.api.status.side_effect = [requests.ReadTimeout(),
+                                       {"id": "playerok-pubg-deal-2", "status": "completed"},
+                                       {"id": "playerok-pubg-deal-3", "status": "completed"},
+                                       {"id": "playerok-pubg-deal-1", "status": "completed"}]
+        self.begin("5123456789")
+        self.tick()
+        self.assertEqual([p["state"] for p in pubg.parts("deal")], ["pending", "done", "done"])
+        self.due_now()
+        self.tick()
+        self.assertEqual(self.api.buy.call_count, 3)
+        self.assertEqual(self.job()["state"], "done")
+
+    def test_http_diagnostics(self):
+        with patch("modules.fazer_pubg.provider.key", return_value="secret-token"), patch("requests.request") as request:
+            api = Provider("deal")
+            request.return_value.status_code = 429
+            request.return_value.headers = {"Retry-After": "75"}
+            request.return_value.json.return_value = {"code": "RATE_LIMIT", "error": "secret-token"}
+            with self.assertLogs("universal.fazer_pubg") as messages, self.assertRaises(Retry) as retry:
+                api.request("topups/order", payload={"offer_id": "60_uc", "fields": {"player_id": "5123456789"}},
+                            idem="playerok-pubg-deal-2")
+            self.assertEqual(retry.exception.seconds, 75)
+            logs = " ".join(messages.output)
+            for detail in ("POST /topups/order", "HTTP 429", "RATE_LIMIT", "60_uc"):
+                self.assertIn(detail, logs)
+            self.assertNotIn("secret-token", logs)
+            self.assertNotIn("5123456789", logs)
 
     def test_refund(self):
         self.begin()
@@ -382,3 +474,29 @@ class PubgTests(unittest.TestCase):
         self.api.buy.assert_called_once()
         self.assertEqual(self.api.buy.call_args.args[2], 8100)
         self.assertEqual(self.job()["state"], "done")
+
+    def test_legacy_parts_not_replayed(self):
+        self.begin("5123456789")
+        with pubg.db() as db:
+            db.execute("DROP TABLE parts")
+            db.execute("""CREATE TABLE parts(job TEXT, idx INTEGER, size INTEGER, state TEXT,
+                          remote TEXT UNIQUE, PRIMARY KEY(job, idx))""")
+            db.execute("INSERT INTO parts VALUES ('deal',1,60,'done','ord-1')")
+            db.execute("INSERT INTO parts VALUES ('deal',2,60,'review',NULL)")
+            db.execute("INSERT INTO parts VALUES ('deal',3,60,'sending',NULL)")
+        pubg.initialize()
+        self.api.buy.reset_mock()
+        self.tick()
+        self.api.buy.assert_not_called()
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertIn("ord-1", telegram.details("deal"))
+
+    def test_ucstatus_telegram(self):
+        self.begin("5123456789")
+        msg = Message(message_id=7, date=0, chat={"id": 1, "type": "private"},
+                      from_user={"id": 1, "first_name": "Test", "is_bot": False},
+                      text="/ucstatus https://playerok.com/deal/deal")
+        with patch("core.access.is_signed", return_value=True), patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            asyncio.run(telegram.router.propagate_event("message", msg, state=AsyncMock(), bot=Mock()))
+            answer.assert_awaited_once()
+            self.assertIn("180/180 UC", answer.call_args.args[0])

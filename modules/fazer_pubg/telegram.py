@@ -1,4 +1,5 @@
 import asyncio
+import re
 import secrets
 import time
 from collections import Counter
@@ -71,19 +72,61 @@ async def home(message, state, note=""):
     ])
 
 
+JOB_LABELS = {"new": "новый", "reply": "получен ID", "waiting": "ожидает ID", "asking": "запрос ID",
+              "paying": "оплата", "poll": "доставка", "done": "выполнен", "manual": "вручную"}
+
+PART_LABELS = {"sending": "отправка", "pending": "проверка доставки", "retry": "ожидает повтора",
+               "done": "доставлено", "rejected": "отклонено", "review": "требует сверки"}
+
+
+def details(deal_id):
+    with pubg.db() as db:
+        job = db.execute("SELECT * FROM jobs WHERE id=?", (deal_id,)).fetchone()
+    if not job:
+        return "Сделка не найдена в локальной истории PUBG."
+    parts = pubg.parts(deal_id)
+    delivered = sum(p["size"] for p in parts if p["state"] == "done")
+    lines = [f"PUBG · {deal_id}", f"{JOB_LABELS[job['state']]} · подтверждено {delivered}/{job['amount']} UC"]
+    if job["reason"]:
+        lines.append(job["reason"])
+    for part in parts:
+        line = f"№{part['idx']} · {part['size']} UC · {PART_LABELS.get(part['state'], part['state'])}"
+        if part["tries"]:
+            line += f" · POST × {part['tries']}"
+        if part["remote"]:
+            line += f" · {part['remote']}"
+        if part["error"]:
+            line += " · " + part["error"]
+        if part["state"] == "retry" and job["state"] == "poll":
+            line += f" · через ~{max(0, round(part['due'] - time.time()))} с"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+@router.message(Command("ucstatus"))
+async def order_details(message, command):
+    value = (command.args or "").strip()
+    match = re.fullmatch(r"(?:https://playerok\.com/deals?/)?([a-zA-Z0-9_-]{1,100})/?", value)
+    if not match:
+        return await message.answer("Отправьте /ucstatus и ID или ссылку на сделку через пробел.")
+    text = await asyncio.to_thread(details, match[1])
+    while text:
+        end = len(text) if len(text) <= 3500 else max(1, text.rfind("\n", 0, 3500))
+        await message.answer(text[:end], parse_mode=None)
+        text = text[end:].lstrip("\n")
+
+
 def history(manual):
     with pubg.db() as db:
         rows = db.execute("SELECT * FROM jobs WHERE (?=0 OR state='manual') ORDER BY rowid DESC LIMIT 15",
                           (manual,)).fetchall()
-    labels = {"new": "новый", "reply": "проверка ID", "waiting": "ожидает ID", "asking": "запрос ID",
-              "paying": "оплата", "poll": "доставка", "done": "выполнен", "manual": "вручную"}
     lines = []
     for job in rows:
         delivered = sum(p["size"] for p in pubg.parts(job["id"]) if p["state"] == "done")
         url = "https://playerok.com/deal/" + escape(job["id"])
         lines.append(f'<a href="{url}">{delivered}/{job["amount"]} UC · {escape(job["id"][:8])}</a>'
-                     f' · {labels[job["state"]]} {escape(job["reason"])}')
-    return "\n".join(lines) or "Заказов пока нет."
+                     f' · {JOB_LABELS[job["state"]]} {escape(job["reason"][:90])}')
+    return "\n".join(lines + ["\nПодробнее · /ucstatus и ID сделки"]) if lines else "Заказов пока нет."
 
 
 @router.callback_query(F.data.startswith("pubg:"))
