@@ -4,9 +4,12 @@ from tempfile import NamedTemporaryFile
 import os
 import asyncio
 
+from core.text import esc
+
 from .. import templates as templ
 from .. import states
-from ..helpful import throw_float_message
+from ..helpful import throw_float_message, MessageCallback
+from ..helpful import pl_call, pl_account, pl_bot
 
 from ..callback_handlers.page import callback_chat_page
 from ..callback_handlers.actions_other import (
@@ -22,63 +25,83 @@ from utils import parse_date
 router = Router()
 
 
+ALBUM_WAIT = 1.2
+_albums: dict[tuple, list[types.Message]] = {} # (чат, альбом) → части; живёт, пока первое фото ждёт остальные
+
+
+def _join_album(message: types.Message) -> bool:
+    # вызывается до первого await хендлера: части альбома приходят параллельно, первая должна занять ключ сразу
+    if not (message.photo and message.media_group_id):
+        return False
+    key = (message.chat.id, message.media_group_id)
+    if key in _albums:
+        _albums[key].append(message)
+        return True
+    _albums[key] = [message]
+    return False
+
+
+def _drop_album(message: types.Message):
+    if message.media_group_id:
+        _albums.pop((message.chat.id, message.media_group_id), None)
+
+
+@router.message(F.photo, F.media_group_id, lambda message: (message.chat.id, message.media_group_id) in _albums)
+async def handler_album_part(message: types.Message):
+    # первое фото альбома уже сбросило стейт — остальные части сюда, к нему
+    _join_album(message)
+
+
+async def _collect_album(message: types.Message) -> list[types.Message]:
+    key = (message.chat.id, message.media_group_id)
+    try:
+        await asyncio.sleep(ALBUM_WAIT)
+    finally:
+        parts = _albums.pop(key, [message])
+    return sorted(parts, key=lambda m: m.message_id)
+
+
 async def _send_mess(message: types.Message, state: FSMContext):
     data = await state.get_data()
     chat_id = data.get("chat_id")
 
     from plbot.playerokbot import get_playerok_bot as plbot
-    acc = plbot().account
-    chat = plbot().get_chat_by_id(chat_id)
+    acc = pl_account()
+    chat = await pl_call(pl_bot().get_chat_by_id, chat_id)
 
-    sent_msg = ""
-
-    text = None
-    if message.text:
-        if len(message.text) <= 0:
-            raise Exception("❌ Слишком короткий текст")
-
-        text = message.text
-        sent_msg += message.text
+    parts = await _collect_album(message) if message.photo and message.media_group_id else [message]
+    text = message.text or next((m.caption for m in parts if m.caption), None)
+    sent_msg = esc(text) if text else ""
 
     photo_paths = []
-    if message.photo:
-        photos_messages = [message]
-
-        if message.media_group_id:
-            await asyncio.sleep(1)
-            data = await state.get_data()
-            photos_messages = data.get("album_messages", []) + [message]
-            await state.update_data(album_messages=photos_messages)
-
-        for msg in photos_messages:
-            photo = msg.photo[-1]
-
+    try:
+        for msg in parts:
+            if not msg.photo:
+                continue
             with NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
-                await message.bot.download(photo, destination=tmp.name)
                 photo_paths.append(tmp.name)
+            await message.bot.download(msg.photo[-1], destination=photo_paths[-1])
+        if photo_paths:
+            sent_msg += f", <b>Изображения ({len(photo_paths)})</b>"
 
-        if message.caption:
-            text = message.caption
-            sent_msg += message.caption
-            await asyncio.sleep(1)
-
-        sent_msg += f", <b>Изображения ({len(photo_paths)})</b>"
-
-    acc.send_message(
-        chat_id=chat.id, 
-        text=text,
-        images=photo_paths
-    )
-    
-    for path in photo_paths:
-        try: os.remove(path)
-        except: pass
+        await pl_call(
+            acc.send_message,
+            chat_id=chat.id,
+            text=text,
+            images=photo_paths
+        )
+    finally:
+        for path in photo_paths:
+            try: os.remove(path)
+            except OSError: pass
 
     return acc, chat, sent_msg
 
 
 @router.message(states.ActionsStates.waiting_for_fast_answer_message, F.text | F.photo)
 async def handler_waiting_for_fast_answer_message(message: types.Message, state: FSMContext):
+    if _join_album(message):
+        return
     try:
         await state.set_state(None)
         await throw_float_message(state, message, "⌛")
@@ -100,10 +123,14 @@ async def handler_waiting_for_fast_answer_message(message: types.Message, state:
             text=templ.do_action_text(e),
             reply_markup=templ.destroy_kb()
         )
+    finally:
+        _drop_album(message) # хендлер упал раньше сборки — ключ альбома не должен висеть
 
 
 @router.message(states.ActionsStates.waiting_for_chat_answer_message, F.text | F.photo)
 async def handler_waiting_for_chat_answer_message(message: types.Message, state: FSMContext):
+    if _join_album(message):
+        return
     try:
         await state.set_state(None)
         await throw_float_message(state, message, "⌛")
@@ -111,7 +138,7 @@ async def handler_waiting_for_chat_answer_message(message: types.Message, state:
         data = await state.get_data()
         chat = data.get("chat")
         
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         _, _, sent_msg = await _send_mess(message, state)
 
@@ -138,6 +165,8 @@ async def handler_waiting_for_chat_answer_message(message: types.Message, state:
             text=templ.chat_float_text(chat, e),
             reply_markup=templ.back_kb(calls.ChatPage(id=chat.id).pack())
         )
+    finally:
+        _drop_album(message) # хендлер упал раньше сборки — ключ альбома не должен висеть
 
 
 @router.message(states.ActionsStates.waiting_for_fast_problem_description, F.text | F.photo)
@@ -149,7 +178,7 @@ async def handler_waiting_for_fast_problem_description(message: types.Message, s
         deal_id = data.get("deal_id")
         mt_str = data.get("mt_str")
 
-        problem_desc = message.text
+        problem_desc = (message.text or message.caption or "").strip() # фото без подписи — описания нет
         if len(problem_desc) < 6:
             raise Exception("❌ Слишком короткое описание проблемы. Минимум 6 символов")
         
@@ -160,7 +189,7 @@ async def handler_waiting_for_fast_problem_description(message: types.Message, s
             text=templ.do_action_text(
                 f"✔️ Подтвердите <b>создание проблемы</b>:"
                 f"\n・ Категория: <blockquote>{mt_str}</blockquote>"
-                f"\n\n・ Описание: <blockquote>{problem_desc}</blockquote>"
+                f"\n\n・ Описание: <blockquote>{esc(problem_desc)}</blockquote>"
             ),
             reply_markup=templ.confirm_kb(
                 confirm_cb=calls.FastReportDealProblem(id=deal_id).pack(),
@@ -185,7 +214,7 @@ async def handler_waiting_for_problem_description(message: types.Message, state:
         deal_id = data.get("deal_id")
         mt_str = data.get("mt_str")
 
-        problem_desc = message.text
+        problem_desc = (message.text or message.caption or "").strip() # фото без подписи — описания нет
         if len(problem_desc) < 6:
             raise Exception("❌ Слишком короткое описание проблемы. Минимум 6 символов")
         
@@ -196,7 +225,7 @@ async def handler_waiting_for_problem_description(message: types.Message, state:
             text=templ.deal_float_text(
                 f"✔️ Подтвердите <b>создание проблемы</b>:"
                 f"\n・ Категория: <blockquote>{mt_str}</blockquote>"
-                f"\n\n・ Описание: <blockquote>{problem_desc}</blockquote>"
+                f"\n\n・ Описание: <blockquote>{esc(problem_desc)}</blockquote>"
             ),
             reply_markup=templ.confirm_kb(
                 confirm_cb=calls.ReportDealProblem(id=deal_id).pack(),
@@ -221,7 +250,7 @@ async def handler_waiting_for_items_game_name(message: types.Message, state: FSM
         await state.update_data(game_name=name)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        games = plbot().account.get_games(name=name).games
+        games = (await pl_call(pl_account().get_games, name=name)).games
         await state.update_data(games=games)
         
         await throw_float_message(
@@ -249,12 +278,11 @@ async def handler_waiting_for_trans_min_value(message: types.Message, state: FSM
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not message.text.isdigit() or not (1 <= int(message.text) <= 999999):
             raise Exception("❌ Вы должны ввести числовое значение")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         await callback_change_transactions_filter(
             callback, calls.ChangeTransactionsFilter(min_val=int(message.text)), state
         )
@@ -273,12 +301,11 @@ async def handler_waiting_for_trans_max_value(message: types.Message, state: FSM
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not message.text.isdigit() or not (1 <= int(message.text) <= 999999):
             raise Exception("❌ Вы должны ввести числовое значение")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         await callback_change_transactions_filter(
             callback, calls.ChangeTransactionsFilter(max_val=int(message.text)), state
         )
@@ -297,12 +324,11 @@ async def handler_waiting_for_trans_from_date(message: types.Message, state: FSM
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not parse_date(message.text):
             raise Exception("❌ Неверный формат даты. Пример: 01.05.2026")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         try:
             await callback_change_transactions_filter(
                 callback, calls.ChangeTransactionsFilter(from_dt=message.text), state
@@ -324,12 +350,11 @@ async def handler_waiting_for_trans_to_date(message: types.Message, state: FSMCo
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not parse_date(message.text):
             raise Exception("❌ Неверный формат даты. Пример: 01.05.2026")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         try:
             await callback_change_transactions_filter(
                 callback, calls.ChangeTransactionsFilter(to_dt=message.text), state
@@ -354,7 +379,7 @@ async def handler_waiting_for_reviews_game_name(message: types.Message, state: F
         await state.update_data(game_name=name)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        games = plbot().account.get_games(name=name).games
+        games = (await pl_call(pl_account().get_games, name=name)).games
         await state.update_data(games=games)
         
         await throw_float_message(
@@ -382,12 +407,11 @@ async def handler_waiting_for_reviews_min_item_price(message: types.Message, sta
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not message.text.isdigit() or not (1 <= int(message.text) <= 999999):
             raise Exception("❌ Вы должны ввести числовое значение")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         await callback_change_reviews_filter(
             callback, calls.ChangeReviewsFilter(min_pr=int(message.text)), state
         )
@@ -406,12 +430,11 @@ async def handler_waiting_for_reviews_max_item_price(message: types.Message, sta
         await state.set_state(None)
 
         data = await state.get_data()
-        callback = data.get("callback")
+        callback = MessageCallback(message)
         
         if not message.text.isdigit() or not (1 <= int(message.text) <= 999999):
             raise Exception("❌ Вы должны ввести числовое значение")
         
-        await message.bot.delete_message(message.chat.id, message.message_id)
         await callback_change_reviews_filter(
             callback, calls.ChangeReviewsFilter(max_pr=int(message.text)), state
         )

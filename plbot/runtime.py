@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any
 from colorama import Fore
 
 from core import gate
+from core.proxy import normalize_proxy
 from core import handlers as core_handlers
+from settings import Settings as sett
 
 if TYPE_CHECKING:
     from plbot.playerokbot import PlayerokBot
@@ -133,7 +135,7 @@ class PlayerokRuntime:
 
         from utils import notify_pl_session_ended, save_pl_cookies
 
-        api = self.plbot.config["playerok"]["api"]
+        api = sett.get("config")["playerok"]["api"]
 
         def sync_cookies(cookies: dict[str, str]):
             # одна точка продления сессии: новые токены — в конфиг и сразу старому Account
@@ -150,7 +152,7 @@ class PlayerokRuntime:
         client = Client(
             cookies=api["cookies"],
             user_agent=api["user_agent"] or None,
-            proxy=api["proxy"] or None,
+            proxy=normalize_proxy(api["proxy"]) or None,
             timeout=api["requests_timeout"] or 30,
             request_gate=gate.get_request_gate(),
             on_cookies_update=on_cookies_update,
@@ -210,8 +212,6 @@ class PlayerokRuntime:
             with self._pending_lock:
                 self._legacy_pending -= 1
                 if self._legacy_pending <= 0:
-                    if self._legacy_stuck:
-                        logger.info(f"{Fore.LIGHTWHITE_EX}Хендлеры Playerok догнали очередь событий")
                     self._legacy_stuck = False
 
     def _legacy_stack(self) -> str:
@@ -248,18 +248,20 @@ class PlayerokRuntime:
     async def _heartbeat(self):
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
+            since = self.legacy_busy_since
+            busy = time.monotonic() - since if since else 0
+            if busy > LEGACY_TIMEOUT:
+                logger.warning(f"{Fore.LIGHTYELLOW_EX}Хендлеры Playerok заняты одним событием уже {busy:.0f} сек.")
             try:
                 source = getattr(self.dispatcher, "_source", None)
                 queue = source._queue.qsize() if source is not None else None
-                busy = time.monotonic() - self.legacy_busy_since if self.legacy_busy_since else 0
                 last = f"{time.time() - self.last_event_at:.0f} сек. назад" if self.last_event_at else "ещё не было"
+                # только в latest.log: в консоли не нужен, а по нему разбираем «не пришла сделка»
                 logger.debug(
                     f"Пульс Playerok: последнее событие {last}, в очереди {queue}, "
                     f"хендлеры 1.x заняты {busy:.0f} сек., пауз по 429 от старого API {gate.pauses_count()}, "
                     f"запросов сейчас {gate.get_request_gate().active}"
                 )
-                if busy > LEGACY_TIMEOUT:
-                    logger.warning(f"{Fore.LIGHTYELLOW_EX}Хендлеры Playerok заняты одним событием уже {busy:.0f} сек.")
             except Exception:
                 logger.debug(f"Ошибка пульса Playerok: {traceback.format_exc()}")
 

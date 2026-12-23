@@ -1,5 +1,17 @@
 import os
 import sys
+
+import bootstrap # до сторонних библиотек: после обновления или на свежей установке их может ещё не быть
+if __name__ == "__main__":
+    exit_code = bootstrap.supervise()
+    if exit_code is not None:
+        sys.exit(exit_code)
+if __name__ == "__main__" and not bootstrap.ensure_requirements():
+    if sys.stdin and sys.stdin.isatty():
+        try: input("Нажмите Enter, чтобы закрыть окно...")
+        except Exception: pass
+    sys.exit(1)
+
 import asyncio
 import traceback
 from threading import Thread
@@ -10,7 +22,6 @@ from __init__ import ACCENT_COLOR, VERSION
 from core.utils import (
     set_title, 
     setup_logger, 
-    install_requirements, 
     patch_requests, 
     init_main_loop, 
     acquire_instance_lock
@@ -30,6 +41,8 @@ from updater import (
     check_new_releases_task
 )
 from utils import configure_config
+from settings import config_problem
+from core.storage import store
 
 
 logger = getLogger("universal")
@@ -100,10 +113,20 @@ if __name__ == "__main__":
         sys.exit(1)
 
     try:
-        install_requirements("requirements.txt") # установка недостающих зависимостей, если таковые есть
         patch_requests()
         setup_logger()
         bootreport.start_capture()
+
+        problem = config_problem()
+        if problem:
+            show_panel(
+                f"{Fore.LIGHTRED_EX}■ Файл настроек повреждён",
+                f"bot_settings/config.json не читается: {problem}.\n\n"
+                f"Исправьте ошибку в файле или восстановите его из бэкапа в папке bot_settings/backups и запустите бота снова. "
+                f"Если удалить файл, бот создаст новый и попросит настроить всё заново",
+                "red"
+            )
+            sys.exit(1)
         
         set_title(f"Playerok Universal v{VERSION} by @friedfluoride")
         from core.console import print_panel
@@ -120,6 +143,10 @@ if __name__ == "__main__":
         
         check_for_updates()
         configure_config() # в консоли — только токен Telegram, остальное настраивается в самом ТГ-боте
+        from core.console import disable_quick_edit
+        disable_quick_edit() # после ввода токена: вставка правым кликом в QuickEdit привычнее
+        from core import notify
+        store.set_warning_handler(notify.storage_warning)
 
         logger.info(f"{Fore.LIGHTYELLOW_EX}Проверяю подключение к Playerok...")
         problem = diagnose()
@@ -130,7 +157,7 @@ if __name__ == "__main__":
             start_modules()
             main_loop.run_until_complete(start_telegram_bot())
             main_loop.run_until_complete(start_playerok_bot())
-            asyncio.run(call_bot_event("ON_INIT"))
+            main_loop.run_until_complete(call_bot_event("ON_INIT"))
             Thread(target=bootreport.send_report, args=(get_modules(),), daemon=True).start()
 
         main_loop.create_task(clear_logs_task())

@@ -28,7 +28,7 @@ from core.handlers import (
     call_bot_event,
     catch_up_init_events
 )
-from data import Data as data, SYSTEM_DATA, DISABLED_MODULES
+from data import Data as data, SYSTEM_DATA
 from core.configs import TEMP_DIR
 from core.utils import install_requirements
 from core import bootreport
@@ -117,9 +117,23 @@ def get_module_by_uuid(module_uuid: UUID) -> Module | None:
     except: return None
 
 
-async def _enable_module(module: Module) -> bool:
+class ModuleNotLoaded(Exception):
+    def __init__(self, module_uuid):
+        super().__init__(f"модуль {module_uuid} не найден — возможно, его удалили или бот уже перезапускался")
+
+
+def _require_module(module_uuid: UUID) -> Module:
+    module = get_module_by_uuid(module_uuid)
+    if module is None:
+        raise ModuleNotLoaded(module_uuid)
+    return module
+
+
+async def _enable_module(module: Module) -> None:
     global loaded_modules
 
+    if module.enabled: # повторное включение удвоило бы хендлеры — покупатель получал бы всё дважды
+        return
     container = _routers_container(module) if module.playerok_routers else None # раньше хендлеров: сломается — модуль не включится наполовину
     register_bot_event_handlers(module.bot_event_handlers)
     register_playerok_event_handlers(module.playerok_event_handlers)
@@ -148,8 +162,7 @@ async def enable_module(module_uuid: UUID) -> bool:
     :rtype: `bool`
     """
     try:
-        module = get_module_by_uuid(module_uuid)
-    
+        module = _require_module(module_uuid)
         await _enable_module(module)
         logger.info(f"Модуль {Fore.LIGHTWHITE_EX}{module.meta.name} {Fore.WHITE}включен")
         
@@ -159,9 +172,11 @@ async def enable_module(module_uuid: UUID) -> bool:
         return False
 
 
-async def _disable_module(module: Module) -> bool:
+async def _disable_module(module: Module) -> None:
     global loaded_modules
-        
+
+    if not module.enabled:
+        return
     remove_bot_event_handlers(module.bot_event_handlers)
     remove_playerok_event_handlers(module.playerok_event_handlers)
     if module.playerok_container is not None:
@@ -186,8 +201,7 @@ async def disable_module(module_uuid: UUID) -> bool:
     :rtype: `bool`
     """
     try:
-        module = get_module_by_uuid(module_uuid)
-    
+        module = _require_module(module_uuid)
         await _disable_module(module)
         logger.info(f"Модуль {Fore.LIGHTWHITE_EX}{module.meta.name} {Fore.WHITE}выключен")
         
@@ -208,27 +222,80 @@ async def reload_module(module_uuid: str):
     :rtype: `bool`
     """
     try:
-        module = get_module_by_uuid(module_uuid)
-        
-        await _disable_module(module)
-        if f"{MODULES_DIR}.{module._dir_name}" in sys.modules:
-            del sys.modules[f"{MODULES_DIR}.{module._dir_name}"]
-        imported = importlib.import_module(f"{MODULES_DIR}.{module._dir_name}")
-        # хендлеры и роутеры — из нового импорта, иначе подключатся объекты прошлой версии модуля
+        module = _require_module(module_uuid)
+        was_enabled = module.enabled
+        await _disable_module(module) # старая версия гасит свои циклы до того, как появится новый код
+        try:
+            imported = _reimport(module._dir_name)
+        except Exception:
+            if was_enabled: # новый код не импортировался — возвращаем прежнюю версию
+                await _enable_module(module)
+            raise
+
+        old_tg_routers = module.telegram_bot_routers
+        module.meta = _meta_of(imported)
         module.bot_event_handlers = getattr(imported, "BOT_EVENT_HANDLERS", None) or {}
         module.playerok_event_handlers = getattr(imported, "PLAYEROK_EVENT_HANDLERS", None) or {}
+        module.telegram_bot_routers = getattr(imported, "TELEGRAM_BOT_ROUTERS", None) or []
         module.playerok_routers = _playerok_routers_of(imported)
         module.playerok_container = None
-        await _enable_module(module)
+        _reattach_telegram_routers(module, old_tg_routers)
+        if was_enabled:
+            await _enable_module(module)
 
         logger.info(f"Модуль {Fore.LIGHTWHITE_EX}{module.meta.name} {Fore.WHITE}перезагружен")
         return True
     except Exception as e:
         logger.error(f"{Fore.LIGHTRED_EX}Ошибка при перезагрузке модуля {module_uuid}: {Fore.WHITE}{e}")
+        logger.debug(traceback.format_exc())
         return False
 
 
+def _module_keys(stem: str) -> list[str]:
+    name = f"{MODULES_DIR}.{stem}"
+    return [key for key in list(sys.modules) if key == name or key.startswith(name + ".")]
+
+
+def _reimport(stem: str):
+    # подмодули тоже: иначе у модулей-пакетов «перезагрузка» оставляла старый код хендлеров
+    old = {key: sys.modules.pop(key) for key in _module_keys(stem)}
+    importlib.invalidate_caches()
+    try:
+        imported = importlib.import_module(f"{MODULES_DIR}.{stem}")
+        _playerok_routers_of(imported)
+        _meta_of(imported)
+        return imported
+    except BaseException:
+        for key in _module_keys(stem):
+            sys.modules.pop(key, None)
+        sys.modules.update(old)
+        raise
+
+
+def _reattach_telegram_routers(module: Module, old_routers: list):
+    # роутеры ТГ — объекты нового импорта: старые вынимаем вместе с обёртками, иначе кнопки плагина шли бы в старый код
+    try:
+        from tgbot.telegrambot import get_telegram_bot
+        tgbot = get_telegram_bot()
+    except Exception:
+        tgbot = None
+    if tgbot is not None: # ТГ-бот ещё не поднят — подключит роутеры сам при запуске
+        tgbot.replace_module_routers(module, old_routers)
+
+
 IGNORED_NAMES = {"__pycache__", "__init__.py"}
+
+
+def _meta_of(module) -> ModuleMeta:
+    return ModuleMeta(
+        module.PREFIX,
+        module.VERSION,
+        module.NAME,
+        module.DESCRIPTION,
+        module.AUTHORS,
+        module.LINKS,
+        bool(getattr(module, "GROUP_ACCESS", False))
+    )
 
 
 def _import_module_object(stem: str) -> Module:
@@ -236,15 +303,7 @@ def _import_module_object(stem: str) -> Module:
     return Module(
         uuid.uuid4(),
         enabled=False,
-        meta=ModuleMeta(
-            module.PREFIX,
-            module.VERSION,
-            module.NAME,
-            module.DESCRIPTION,
-            module.AUTHORS,
-            module.LINKS,
-            bool(getattr(module, "GROUP_ACCESS", False))
-        ),
+        meta=_meta_of(module),
         bot_event_handlers=getattr(module, "BOT_EVENT_HANDLERS", None) or {},
         playerok_event_handlers=getattr(module, "PLAYEROK_EVENT_HANDLERS", None) or {},
         telegram_bot_routers=getattr(module, "TELEGRAM_BOT_ROUTERS", None) or [],
@@ -279,6 +338,14 @@ def _routers_container(module: Module):
             container.include_router(router)
         module.playerok_container = container
     return module.playerok_container
+
+
+def _on_legacy_api(module: Module) -> bool:
+    # сделки ядро раздаёт через NEW_DEAL — плагин с matches_item / observer уже написан под ядро 2.0
+    if not module.playerok_event_handlers or module.playerok_routers:
+        return False
+    handlers = [handler for group in module.playerok_event_handlers.values() for handler in group]
+    return not any(getattr(handler, "matches_item", None) or getattr(handler, "observer", False) for handler in handlers)
 
 
 def _legacy_api_notice(names: list[str]) -> str:
@@ -325,7 +392,7 @@ def load_modules() -> list[Module]:
             if os.path.isfile(requirements):
                 install_requirements(requirements)
             module = _import_module_object(stem)
-            if module.playerok_event_handlers and LEGACY_API_DEADLINE and date.today() > LEGACY_API_DEADLINE:
+            if LEGACY_API_DEADLINE and date.today() > LEGACY_API_DEADLINE and _on_legacy_api(module):
                 text = (
                     f"Плагин {module.meta.name} написан под старый API Playerok (1.x), а с "
                     f"{LEGACY_API_DEADLINE.strftime('%d.%m.%Y')} такие плагины не загружаются. Попросите разработчика обновить его."
@@ -343,7 +410,7 @@ def load_modules() -> list[Module]:
             )
             bootreport.add_error(stem, "load", trace)
 
-    legacy = [module.meta.name for module in modules if module.playerok_event_handlers]
+    legacy = [module.meta.name for module in modules if _on_legacy_api(module)]
     if legacy:
         notice = _legacy_api_notice(legacy)
         logger.warning(f"{Fore.LIGHTYELLOW_EX}{notice}")
@@ -798,32 +865,17 @@ def check_installed_modules(names: list[str]) -> list[dict]:
     return results
 
 
-def _format_string(count: int):
-    last_num = int(str(count)[-1])
-    if last_num == 1: 
-        return f"Подключен {Fore.LIGHTWHITE_EX}{count} модуль"
-    elif 2 <= last_num <= 4: 
-        return f"Подключено {Fore.LIGHTWHITE_EX}{count} модуля"
-    elif 5 <= last_num <= 9 or last_num == 0: 
-        return f"Подключено {Fore.LIGHTWHITE_EX}{count} модулей"
-
-
-_disabled_lock = threading.Lock()
-
-
 def get_disabled_modules() -> list[str]:
     return list(data.get("disabled_modules", SYSTEM_DATA) or [])
 
 
 def set_module_disabled(name: str, disabled: bool):
     # только по воле юзера: самовыключение плагина по лицензии сюда не пишется
-    with _disabled_lock:
-        names = get_disabled_modules()
-        if disabled == (name in names):
-            return
-        names = names + [name] if disabled else [n for n in names if n != name]
-        os.makedirs(os.path.dirname(DISABLED_MODULES.path), exist_ok=True)
-        data.set("disabled_modules", names, SYSTEM_DATA)
+    with data.edit("disabled_modules", SYSTEM_DATA) as names:
+        if disabled and name not in names:
+            names.append(name)
+        elif not disabled:
+            names[:] = [n for n in names if n != name]
 
 
 async def connect_modules(modules: list[Module]):

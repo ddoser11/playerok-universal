@@ -1,3 +1,5 @@
+import re
+import asyncio
 import os
 import traceback
 from html import escape
@@ -27,6 +29,8 @@ from core.modules import (
     install_staged_module
 )
 
+from core.text import esc, display_proxy
+
 from .. import templates as templ
 from .. import states
 from .. import callback_datas as calls
@@ -39,9 +43,7 @@ from utils import (
     is_user_agent_valid,
     is_proxy_valid,
     is_proxy_working,
-    is_url_valid,
-    is_custom_api_url_working,
-    normalize_custom_api_url
+    normalize_proxy
 )
 
 
@@ -59,9 +61,8 @@ async def handler_waiting_for_cookies(message: types.Message, state: FSMContext)
         if not check_cookies(str_cookies):
             raise Exception("❌ Неверные Cookie-данные. Убедитесь, что они указаны в формате Header String")
 
-        config = sett.get("config")
-        config["playerok"]["api"]["cookies"] = str_cookies
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["api"]["cookies"] = str_cookies
 
         await throw_float_message(
             state=state,
@@ -108,9 +109,8 @@ async def handler_waiting_for_session_cookies(message: types.Message, state: FSM
         )
 
     await state.set_state(None)
-    config = sett.get("config")
-    config["playerok"]["api"]["cookies"] = str_cookies
-    sett.set("config", config)
+    with sett.edit("config") as config:
+        config["playerok"]["api"]["cookies"] = str_cookies
 
     # сессия уже мёртвая, запущенный бот новые куки сам не подхватит — перезапускаем
     mess = await throw_float_message(
@@ -133,14 +133,13 @@ async def handler_waiting_for_user_agent(message: types.Message, state: FSMConte
         if not is_user_agent_valid(user_agent):
             raise Exception("❌ Неверный формат User Agent. Пример: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36")
 
-        config = sett.get("config")
-        config["playerok"]["api"]["user_agent"] = user_agent
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["api"]["user_agent"] = user_agent
 
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.auth_float_text(f"✅ <b>User Agent</b> был успешно изменён на <b>{user_agent}</b>" + templ.RESTART_NOTE),
+            text=templ.auth_float_text(f"✅ <b>User Agent</b> был успешно изменён на <b>{esc(user_agent)}</b>" + templ.RESTART_NOTE),
             reply_markup=templ.restart_offer_kb(calls.MenuNavigation(to="auth").pack())
         )
     except Exception as e:
@@ -157,23 +156,22 @@ async def handler_waiting_for_pl_proxy(message: types.Message, state: FSMContext
     try:
         await state.set_state(None)
         
-        proxy = message.text
+        proxy = normalize_proxy(message.text)
         
         if len(proxy) <= 3:
             raise Exception("❌ Слишком короткое значение")
         if not is_proxy_valid(proxy):
-            raise Exception("❌ Неверный формат прокси. Правильный формат: user:pass@ip:port или ip:port")
-        if not is_proxy_working(proxy):
+            raise Exception("❌ Неверный формат прокси. Правильный формат: user:pass@ip:port, ip:port:user:pass или ip:port")
+        if not await asyncio.to_thread(is_proxy_working, proxy):
             raise Exception("❌ Указанный вами прокси не работает. Нет подключения к playerok.com")
 
-        config = sett.get("config")
-        config["playerok"]["api"]["proxy"] = proxy
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["api"]["proxy"] = proxy
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.auth_float_text(f"✅ <b>Прокси для Playerok</b> был успешно изменён на <b>{proxy}</b>" + templ.RESTART_NOTE),
+            text=templ.auth_float_text(f"✅ <b>Прокси для Playerok</b> был успешно изменён на <b>{esc(display_proxy(proxy))}</b>" + templ.RESTART_NOTE),
             reply_markup=templ.restart_offer_kb(calls.MenuNavigation(to="conn").pack())
         )
     except Exception as e:
@@ -190,23 +188,22 @@ async def handler_waiting_for_tg_proxy(message: types.Message, state: FSMContext
     try:
         await state.set_state(None)
         
-        proxy = message.text
+        proxy = normalize_proxy(message.text)
         
         if len(proxy) <= 3:
             raise Exception("❌ Слишком короткое значение")
         if not is_proxy_valid(proxy):
-            raise Exception("❌ Неверный формат прокси. Правильный формат: user:pass@ip:port или ip:port")
-        if not is_proxy_working(proxy, "https://api.telegram.org/"):
+            raise Exception("❌ Неверный формат прокси. Правильный формат: user:pass@ip:port, ip:port:user:pass или ip:port")
+        if not await asyncio.to_thread(is_proxy_working, proxy, "https://api.telegram.org/"):
             raise Exception("❌ Указанный вами прокси не работает. Нет подключения к api.telegram.org")
 
-        config = sett.get("config")
-        config["telegram"]["api"]["proxy"] = proxy
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["telegram"]["api"]["proxy"] = proxy
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.auth_float_text(f"✅ <b>Прокси для Telegram</b> был успешно изменён на <b>{proxy}</b>" + templ.RESTART_NOTE),
+            text=templ.auth_float_text(f"✅ <b>Прокси для Telegram</b> был успешно изменён на <b>{esc(display_proxy(proxy))}</b>" + templ.RESTART_NOTE),
             reply_markup=templ.restart_offer_kb(calls.MenuNavigation(to="conn").pack())
         )
     except Exception as e:
@@ -214,37 +211,6 @@ async def handler_waiting_for_tg_proxy(message: types.Message, state: FSMContext
             state=state,
             message=message,
             text=templ.auth_float_text(e), 
-            reply_markup=templ.back_kb(calls.MenuNavigation(to="conn").pack())
-        )
-
-
-@router.message(states.SettingsStates.waiting_for_tg_custom_api_url, F.text)
-async def handler_waiting_for_tg_custom_api_url(message: types.Message, state: FSMContext):
-    try:
-        await state.set_state(None)
-
-        cust_api_url = normalize_custom_api_url(message.text.strip())
-
-        if not is_url_valid(cust_api_url):
-            raise Exception("❌ Неверный формат URL. Пример: https://tg-proxy.ваш-поддомен.workers.dev")
-        if not is_custom_api_url_working(cust_api_url):
-            raise Exception("❌ По указанному URL Telegram API не отвечает. Убедитесь, что прокси развёрнут и работает")
-
-        config = sett.get("config")
-        config["telegram"]["api"]["custom_api_url"] = cust_api_url
-        sett.set("config", config)
-
-        await throw_float_message(
-            state=state,
-            message=message,
-            text=templ.conn_float_text(f"✅ <b>Кастомный URL Telegram API</b> был успешно изменён на <b>{cust_api_url}</b>" + templ.RESTART_NOTE),
-            reply_markup=templ.restart_offer_kb(calls.MenuNavigation(to="conn").pack())
-        )
-    except Exception as e:
-        await throw_float_message(
-            state=state,
-            message=message,
-            text=templ.conn_float_text(e),
             reply_markup=templ.back_kb(calls.MenuNavigation(to="conn").pack())
         )
 
@@ -261,9 +227,8 @@ async def handler_waiting_for_requests_timeout(message: types.Message, state: FS
         if int(timeout) < 0:
             raise Exception("❌ Слишком низкое значение")
 
-        config = sett.get("config")
-        config["playerok"]["api"]["requests_timeout"] = int(timeout)
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["api"]["requests_timeout"] = int(timeout)
 
         await throw_float_message(
             state=state,
@@ -280,29 +245,30 @@ async def handler_waiting_for_requests_timeout(message: types.Message, state: FS
         )
 
 
+def parse_notifications_chat_id(text: str | None) -> str:
+    text = (text or "").strip()
+    if re.fullmatch(r"-?[0-9]+", text):
+        # с минусом — готовый ID чата (-100…), без минуса — номер супергруппы, как в ссылке t.me/c/<номер>
+        return text if text.startswith("-") else "-100" + text
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", text):
+        return "@" + text.lstrip("@")
+    raise Exception("❌ Укажите ID чата (например <code>-1001234567890</code>) или @username канала")
+
+
 @router.message(states.SettingsStates.waiting_for_notifications_chat_id, F.text)
 async def handler_waiting_for_notifications_chat_id(message: types.Message, state: FSMContext):
     try:
         await state.set_state(None)
         
-        chat_input = message.text
+        chat_id = parse_notifications_chat_id(message.text)
         
-        if len(chat_input) < 0:
-            raise Exception("❌ Слишком низкое значение")
-        
-        if chat_input.isdigit(): 
-            chat_id = "-100" + str(chat_input).replace("-100", "")
-        else: 
-            chat_id = "@" + str(chat_input).replace("@", "")
-        
-        config = sett.get("config")
-        config["playerok"]["notifications"]["chat_id"] = chat_id
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["notifications"]["chat_id"] = chat_id
 
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.notifications_float_text(f"✅ <b>Чат для уведомлений</b> был успешно изменён на <b>{chat_id}</b>"),
+            text=templ.notifications_float_text(f"✅ <b>Чат для уведомлений</b> был успешно изменён на <b>{esc(chat_id)}</b>"),
             reply_markup=templ.back_kb(calls.MenuNavigation(to="notifications").pack())
         )
     except Exception as e:
@@ -328,9 +294,8 @@ async def handler_waiting_for_auto_withdrawal_interval(message: types.Message, s
         
         interval_int = int(interval)
 
-        config = sett.get("config")
-        config["playerok"]["auto_withdrawal"]["interval"] = interval_int
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["auto_withdrawal"]["interval"] = interval_int
 
         await throw_float_message(
             state=state,
@@ -365,11 +330,10 @@ async def handler_waiting_for_sbp_bank_phone_number(message: types.Message, stat
         if phone_number.startswith("8"):
             phone_number = phone_number.replace("8", "+7", 1)
 
-        config = sett.get("config")
-        config["playerok"]["auto_withdrawal"]["credentials_type"] = "sbp"
-        config["playerok"]["auto_withdrawal"]["sbp_bank_id"] = sbp_bank_id
-        config["playerok"]["auto_withdrawal"]["sbp_phone_number"] = phone_number.strip()
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["auto_withdrawal"]["credentials_type"] = "sbp"
+            config["playerok"]["auto_withdrawal"]["sbp_bank_id"] = sbp_bank_id
+            config["playerok"]["auto_withdrawal"]["sbp_phone_number"] = phone_number.strip()
 
         await throw_float_message(
             state=state,
@@ -396,10 +360,9 @@ async def handler_waiting_for_usdt_address(message: types.Message, state: FSMCon
         if len(address) <= 10:
             raise Exception("❌ Слишком короткое значение")
 
-        config = sett.get("config")
-        config["playerok"]["auto_withdrawal"]["credentials_type"] = "usdt"
-        config["playerok"]["auto_withdrawal"]["usdt_address"] = address
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["auto_withdrawal"]["credentials_type"] = "usdt"
+            config["playerok"]["auto_withdrawal"]["usdt_address"] = address
 
         await throw_float_message(
             state=state,
@@ -426,9 +389,8 @@ async def handler_waiting_for_watermark_value(message: types.Message, state: FSM
         if len(watermark) <= 0 or len(watermark) >= 150:
             raise Exception("❌ Слишком короткое или длинное значение")
 
-        config = sett.get("config")
-        config["playerok"]["watermark"]["value"] = watermark
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["playerok"]["watermark"]["value"] = watermark
         
         await throw_float_message(
             state=state,
@@ -459,9 +421,8 @@ async def handler_waiting_for_logs_max_file_size(message: types.Message, state: 
         
         max_size_int = int(max_size)
 
-        config = sett.get("config")
-        config["logs"]["max_file_size"] = max_size_int
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["logs"]["max_file_size"] = max_size_int
         
         await throw_float_message(
             state=state,
@@ -487,14 +448,13 @@ async def handler_waiting_for_new_fast_reply_text(message: types.Message, state:
         data = await state.get_data()
         last_page = data.get("last_page", 0)
 
-        fast_replies = sett.get("fast_replies")
-        fast_replies.append(text)
-        sett.set("fast_replies", fast_replies)
+        with sett.edit("fast_replies") as fast_replies:
+            fast_replies.append(text)
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.new_fast_reply_text(f"✅ <b>Быстрый ответ</b> успешно добавлен: <blockquote>{text}</blockquote>"),
+            text=templ.new_fast_reply_text(f"✅ <b>Быстрый ответ</b> успешно добавлен: <blockquote>{esc(text)}</blockquote>"),
             reply_markup=templ.back_kb(calls.FastRepliesPagination(page=last_page).pack())
         )
     except Exception as e:
@@ -516,14 +476,13 @@ async def handler_waiting_for_fast_reply_text(message: types.Message, state: FSM
         index = data.get("fast_reply_index")
         last_page = data.get("last_page", 0)
 
-        fast_replies = sett.get("fast_replies")
-        fast_replies[index] = text
-        sett.set("fast_replies", fast_replies)
+        with sett.edit("fast_replies") as fast_replies:
+            fast_replies[index] = text
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.new_fast_reply_text(f"✅ <b>Текст авто-ответ</b> был успешно изменён на: <blockquote>{text}</blockquote>"),
+            text=templ.new_fast_reply_text(f"✅ <b>Текст авто-ответ</b> был успешно изменён на: <blockquote>{esc(text)}</blockquote>"),
             reply_markup=templ.back_kb(calls.FastRepliesPagination(page=last_page).pack())
         )
     except Exception as e:

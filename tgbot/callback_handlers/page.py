@@ -4,11 +4,14 @@ from aiogram.fsm.context import FSMContext
 
 import asyncio
 
+from settings import Settings as sett
 from core.blacklist import get_blacklist
+from core.text import item_hash
 
 from .. import templates as templ
 from .. import callback_datas as calls
-from ..helpful import throw_float_message
+from ..helpful import throw_float_message, notify
+from ..helpful import pl_call, pl_account
 
 
 router = Router()
@@ -17,12 +20,17 @@ router = Router()
 @router.callback_query(calls.CustomCommandPage.filter())
 async def callback_custom_command_page(callback: CallbackQuery, callback_data: calls.CustomCommandPage, state: FSMContext):
     await state.set_state(None)
-    
-    command = callback_data.command
-    await state.update_data(custom_command=command)
-    
     data = await state.get_data()
     last_page = data.get("last_page", 0)
+
+    commands = list(sett.get("custom_commands").keys())
+    index = callback_data.index
+    if not 0 <= index < len(commands) or item_hash(commands[index]) != callback_data.h:
+        from .pagination import callback_custom_commands_pagination
+        await notify(callback, "🔄 Список команд уже изменился — откройте команду заново", alert=True)
+        return await callback_custom_commands_pagination(callback, calls.CustomCommandsPagination(page=last_page), state)
+    command = commands[index]
+    await state.update_data(custom_command=command)
     
     await throw_float_message(
         state=state,
@@ -65,7 +73,9 @@ async def callback_auto_delivery_page(callback: CallbackQuery, callback_data: ca
     await state.set_state(None)
     
     index = callback_data.index
-    await state.update_data(auto_delivery_index=index)
+    auto_deliveries = sett.get("auto_deliveries") or []
+    entry = auto_deliveries[index] if 0 <= index < len(auto_deliveries) else None
+    await state.update_data(auto_delivery_index=index, auto_delivery_hash=item_hash(entry)) # удаление сверит, что запись та же
     
     data = await state.get_data()
     last_page = data.get("last_page", 0)
@@ -84,7 +94,9 @@ async def callback_data_replacement(callback: CallbackQuery, callback_data: call
     await state.set_state(None)
 
     index = callback_data.index
-    await state.update_data(data_replacement_index=index)
+    replacements = sett.get("data_replacement") or []
+    entry = replacements[index] if 0 <= index < len(replacements) else None
+    await state.update_data(data_replacement_index=index, data_replacement_hash=item_hash(entry))
 
     data = await state.get_data()
     last_page = data.get("last_page", 0)
@@ -131,6 +143,11 @@ async def callback_module_page(callback: CallbackQuery, callback_data: calls.Mod
     data = await state.get_data()
     last_page = data.get("last_page", 0)
     
+    from core.modules import get_module_by_uuid
+    if get_module_by_uuid(module_uuid) is None: # модуль удалили, пока меню висело
+        from .pagination import callback_modules_pagination
+        await notify(callback, "🔄 Этого модуля уже нет — список обновлён", alert=True)
+        return await callback_modules_pagination(callback, calls.ModulesPagination(page=last_page), state)
     await throw_float_message(
         state=state,
         message=callback.message,
@@ -142,9 +159,10 @@ async def callback_module_page(callback: CallbackQuery, callback_data: calls.Mod
 
 @router.callback_query(calls.ChatPage.filter())
 async def callback_chat_page(callback: CallbackQuery, callback_data: calls.ChatPage, state: FSMContext):
+    last_page = 0
     try:
         await state.set_state(None)
-        await throw_float_message(state, callback.message, "⌛️")
+        await throw_float_message(state, callback.message, "⌛️", callback=callback)
 
         chat_id = callback_data.id
         await state.update_data(chat_id=chat_id)
@@ -156,13 +174,13 @@ async def callback_chat_page(callback: CallbackQuery, callback_data: calls.ChatP
         _chat = next((c for c in chats if c.id == chat_id), None)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        acc = plbot().account
+        acc = pl_account()
         
-        chat = acc.get_chat(chat_id)
-        msg_lst = acc.get_chat_messages(chat.id, count=12) or []
-        msgs = [msg for msg in msg_lst.messages if msg][::-1]
-        
-        chat.last_message = msgs[-1]
+        chat = await pl_call(acc.get_chat, chat_id)
+        msg_lst = await pl_call(acc.get_chat_messages, chat.id, count=12)
+        msgs = [msg for msg in getattr(msg_lst, "messages", None) or [] if msg][::-1]
+        if msgs: # в пустом чате последнего сообщения нет
+            chat.last_message = msgs[-1]
         if _chat:
             chats[chats.index(_chat)] = chat
 
@@ -188,7 +206,7 @@ async def callback_chat_page(callback: CallbackQuery, callback_data: calls.ChatP
 async def callback_deal_page(callback: CallbackQuery, callback_data: calls.DealPage, state: FSMContext):
     try:
         await state.set_state(None)
-        await throw_float_message(state, callback.message, "⌛️")
+        await throw_float_message(state, callback.message, "⌛️", callback=callback)
         
         deal_id = callback_data.id
         await state.update_data(deal_id=deal_id)
@@ -200,9 +218,9 @@ async def callback_deal_page(callback: CallbackQuery, callback_data: calls.DealP
         _deal = next((c for c in deals if c.id == deal_id), None)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        acc = plbot().account
+        acc = pl_account()
         
-        deal = acc.get_deal(deal_id)
+        deal = await pl_call(acc.get_deal, deal_id)
         if _deal:
             deals[deals.index(_deal)] = deal
 
@@ -228,7 +246,7 @@ async def callback_deal_page(callback: CallbackQuery, callback_data: calls.DealP
 async def callback_item_page(callback: CallbackQuery, callback_data: calls.ItemPage, state: FSMContext):
     try:
         await state.set_state(None)
-        await throw_float_message(state, callback.message, "⌛️")
+        await throw_float_message(state, callback.message, "⌛️", callback=callback)
         
         item_id = callback_data.id
         await state.update_data(item_id=item_id)
@@ -240,9 +258,9 @@ async def callback_item_page(callback: CallbackQuery, callback_data: calls.ItemP
         _item = next((c for c in items if c.id == item_id), None)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        acc = plbot().account
+        acc = pl_account()
         
-        item = acc.get_item(item_id)
+        item = await pl_call(acc.get_item, item_id)
         if _item:
             items[items.index(_item)] = item
 
@@ -266,9 +284,10 @@ async def callback_item_page(callback: CallbackQuery, callback_data: calls.ItemP
 
 @router.callback_query(calls.TransactionPage.filter())
 async def callback_transaction_page(callback: CallbackQuery, callback_data: calls.TransactionPage, state: FSMContext):
+    last_page = 0
     try:
         await state.set_state(None)
-        await throw_float_message(state, callback.message, "⌛️")
+        await throw_float_message(state, callback.message, "⌛️", callback=callback)
         
         trans_id = callback_data.id
         await state.update_data(transaction_id=trans_id)
@@ -277,12 +296,12 @@ async def callback_transaction_page(callback: CallbackQuery, callback_data: call
         last_page = data.get("last_page", 0)
 
         transes = data.get("transactions") or []
-        if not transes:
-            from plbot.playerokbot import get_playerok_bot as plbot
-            transes = plbot().account.get_transactions()
-            await state.update_data(transactions=transes)
-
         trans = next((c for c in transes if c.id == trans_id), None)
+        if trans is None: # открыли из уведомления — списка ещё нет или в нём нет этой транзакции
+            transes = (await pl_call(pl_account().get_transactions)).transactions or []
+            trans = next((c for c in transes if c.id == trans_id), None)
+        if trans is None:
+            raise Exception("❌ Транзакция не найдена среди последних — откройте её из списка транзакций")
 
         await state.update_data(transaction=trans)
         await throw_float_message(
@@ -304,9 +323,10 @@ async def callback_transaction_page(callback: CallbackQuery, callback_data: call
 
 @router.callback_query(calls.ReviewPage.filter())
 async def callback_review_page(callback: CallbackQuery, callback_data: calls.ReviewPage, state: FSMContext):
+    last_page = 0
     try:
         await state.set_state(None)
-        await throw_float_message(state, callback.message, "⌛️")
+        await throw_float_message(state, callback.message, "⌛️", callback=callback)
         
         review_id = callback_data.id
         await state.update_data(review_id=review_id)
@@ -315,12 +335,12 @@ async def callback_review_page(callback: CallbackQuery, callback_data: calls.Rev
         last_page = data.get("last_page", 0)
 
         reviews = data.get("reviews") or []
-        if not reviews:
-            from plbot.playerokbot import get_playerok_bot as plbot
-            reviews = plbot().account.get_my_reviews()
-            await state.update_data(reviews=reviews)
-
         review = next((c for c in reviews if c.id == review_id), None)
+        if review is None:
+            reviews = (await pl_call(pl_account().get_my_reviews)).reviews or []
+            review = next((c for c in reviews if c.id == review_id), None)
+        if review is None:
+            raise Exception("❌ Отзыв не найден среди последних — откройте его из списка отзывов")
 
         await state.update_data(review=review)
         await throw_float_message(

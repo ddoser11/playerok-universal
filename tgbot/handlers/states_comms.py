@@ -3,6 +3,8 @@ from aiogram.fsm.context import FSMContext
 
 from settings import Settings as sett
 
+from core.text import esc
+
 from .. import templates as templ
 from .. import states
 from .. import callback_datas as calls
@@ -28,7 +30,7 @@ async def handler_waiting_for_new_custom_command(message: types.Message, state: 
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.new_comm_float_text(f"💬 Введите <b>ответ для команды</b> <code>{message.text.strip()}</code>:"),
+            text=templ.new_comm_float_text(f"💬 Введите <b>ответ для команды</b> <code>{esc(message.text.strip())}</code>:"),
             reply_markup=templ.back_kb(calls.CustomCommandsPagination(page=data.get("last_page", 0)).pack())
         )
     except Exception as e:
@@ -61,8 +63,8 @@ async def handler_waiting_for_new_custom_command_answer(message: types.Message, 
             message=message,
             text=templ.new_comm_float_text(
                 f"✔️ Подтвердите <b>добавление новой команды</b>:"
-                f"\n\n<b>· Команда:</b> {cmd}"
-                f"\n<b>· Ответ:</b> <blockquote>{answr}</blockquote>"
+                f"\n\n<b>· Команда:</b> {esc(cmd)}"
+                f"\n<b>· Ответ:</b> <blockquote>{esc(answr)}</blockquote>"
             ),
             reply_markup=templ.confirm_kb(confirm_cb="add_new_custom_command", cancel_cb=calls.CustomCommandsPagination(page=data.get("last_page", 0)).pack())
         )
@@ -86,15 +88,14 @@ async def handler_waiting_for_custom_command_answer(message: types.Message, stat
 
         data = await state.get_data()
         
-        custom_commands = sett.get("custom_commands")
-        custom_commands[data["custom_command"]] = message.text.strip().split('\n')
-        sett.set("custom_commands", custom_commands)
+        with sett.edit("custom_commands") as custom_commands:
+            custom_commands[data["custom_command"]] = message.text.strip().split('\n')
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.comm_page_float_text(f"✅ <b>Текст ответа</b> команды <code>{data['custom_command']}</code> был успешно изменён на: <blockquote>{message.text.strip()}</blockquote>"),
-            reply_markup=templ.back_kb(calls.CustomCommandPage(command=data["custom_command"]).pack())
+            text=templ.comm_page_float_text(f"✅ <b>Текст ответа</b> команды <code>{esc(data['custom_command'])}</code> был успешно изменён на: <blockquote>{esc(message.text.strip())}</blockquote>"),
+            reply_markup=templ.back_kb(templ.command_page_cb(data["custom_command"]))
         )
     except Exception as e:
         data = await state.get_data()
@@ -102,5 +103,5 @@ async def handler_waiting_for_custom_command_answer(message: types.Message, stat
             state=state,
             message=message,
             text=templ.comm_page_float_text(e), 
-            reply_markup=templ.back_kb(calls.CustomCommandPage(command=data["custom_command"]).pack())
+            reply_markup=templ.back_kb(templ.command_page_cb(data["custom_command"]))
         )

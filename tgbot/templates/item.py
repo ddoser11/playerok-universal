@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from playerokapi.types import MyItem, ItemPriorityStatus
 from playerokapi.enums import ItemStatuses, PriorityTypes
 
+from core.text import esc
 from .. import callback_datas as calls
 
 
@@ -15,7 +16,8 @@ def item_text(item: MyItem):
 
     name = item.name
     desc = item.description
-    image = item.attachments[0].url
+    image = item.attachments[0].url if item.attachments else None
+    image_link = f' <a href="{esc(image)}">(Изображение)</a>' if image else ""
     price = f"{item.raw_price}₽ <s>{item.price}</s>" if item.raw_price and item.raw_price != item.price else f"{item.price}₽"
 
     game = item.game.name
@@ -55,7 +57,7 @@ def item_text(item: MyItem):
     if item.data_fields:
         data_str = "<b>💾 Данные:</b>"
         for df in item.data_fields:
-            data_str += f"\n・ <b>{df.label}:</b> {df.value}"
+            data_str += f"\n・ <b>{esc(df.label)}:</b> {esc(df.value)}"
 
     iso_dt = item.created_at
     if iso_dt.endswith("Z"):
@@ -66,8 +68,8 @@ def item_text(item: MyItem):
     
     txt = textwrap.dedent(f"""
         <b>📄🛍️ Страница товара</b>
-        \n<b>📂 Категория:</b> {game} ({cat})\n<b>💰 Цена:</b> {price}
-        \n<b>🏷️ Название:</b> {name} <a href="{image}">(Изображение)</a>\n<b>📃 Описание:</b> <blockquote>{desc}</blockquote>
+        \n<b>📂 Категория:</b> {esc(game)} ({esc(cat)})\n<b>💰 Цена:</b> {price}
+        \n<b>🏷️ Название:</b> {esc(name)}{image_link}\n<b>📃 Описание:</b> <blockquote>{esc(desc)}</blockquote>
         \n<b>👀 Статус:</b> {status_str}\n<b>🚀 Приоритет:</b> {priority}
         \n{data_str}
         \n<b>📅 Дата создания:</b> {date}

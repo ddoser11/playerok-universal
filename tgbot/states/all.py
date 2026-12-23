@@ -1,14 +1,6 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
-class StarsStates(StatesGroup):
-    key = State()
-    link = State()
-    quantity = State()
-    confirm = State()
-    message = State()
-
-
 class PageStates(StatesGroup):
     waiting_for_page = State()
 
@@ -27,7 +19,6 @@ class SetupStates(StatesGroup):
 
 
 class ActionsStates(StatesGroup):
-    waiting_for_chats_search_value = State()
     waiting_for_fast_answer_message = State()
     waiting_for_chat_answer_message = State()
 
@@ -54,7 +45,6 @@ class SettingsStates(StatesGroup):
     waiting_for_requests_timeout = State()
     waiting_for_pl_proxy = State()
     waiting_for_tg_proxy = State()
-    waiting_for_tg_custom_api_url = State()
 
     waiting_for_auto_withdrawal_interval = State()
     waiting_for_sbp_bank_phone_number = State()
@@ -114,7 +104,6 @@ class BlacklistStates(StatesGroup):
 
 class AutoDeliveriesStates(StatesGroup):
     waiting_for_new_auto_delivery_items = State()
-    waiting_for_new_auto_delivery_piece = State()
     waiting_for_new_auto_delivery_message = State()
     waiting_for_new_auto_delivery_goods = State()
     

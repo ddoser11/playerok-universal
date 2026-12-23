@@ -2,6 +2,9 @@ from aiogram.filters.callback_data import CallbackData
 from uuid import UUID
 
 
+class SignedChatPage(CallbackData, prefix="scpage"):
+    id: int
+
 class ModulePage(CallbackData, prefix="modpage"):
     uuid: UUID
 
@@ -9,7 +12,8 @@ class MessagePage(CallbackData, prefix="messpage"):
     message_id: str
 
 class CustomCommandPage(CallbackData, prefix="cucopage"):
-    command: str
+    index: int # сама команда в кнопку не влезает: «:» и длинная кириллица ломали весь раздел
+    h: str = ""
 
 class BlacklistUserPage(CallbackData, prefix="blpage"):
     index: int

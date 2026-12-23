@@ -2,7 +2,11 @@ from aiogram import types, Router, F
 from aiogram.fsm.context import FSMContext
 
 from settings import Settings as sett
-from utils import binding_links
+from html import escape
+
+from utils import binding_links, piece_delivery_conflicts, piece_conflict_text
+
+from core.text import esc
 
 from .. import templates as templ
 from .. import states
@@ -72,7 +76,7 @@ async def handler_waiting_for_new_auto_delivery_message(message: types.Message, 
                 f"✔️ Подтвердите <b>добавление авто-выдачи</b>:"
                 f"\n\n<b>· Товары:</b> {items_frmtd}"
                 f"\n<b>· Тип выдачи:</b> Сообщением"
-                f"\n<b>· Сообщение:</b> {msg}"
+                f"\n<b>· Сообщение:</b> {esc(msg)}"
             ),
             reply_markup=templ.confirm_kb(
                 confirm_cb="add_new_auto_delivery", 
@@ -137,10 +141,13 @@ async def handler_waiting_for_auto_delivery_items(message: types.Message, state:
             "✅ <b>Товары</b> авто-выдачи изменены (выбрано: <b>{count}</b>)"
         )
 
-        auto_deliveries = sett.get("auto_deliveries")
-        auto_deliveries[index]["items"] = items
-        auto_deliveries[index].pop("keyphrases", None)
-        sett.set("auto_deliveries", auto_deliveries)
+        with sett.edit("auto_deliveries") as auto_deliveries:
+            if auto_deliveries[index].get("piece", False):
+                conflicts = piece_delivery_conflicts({"items": items}, auto_deliveries, index)
+                if conflicts:
+                    raise Exception(f"❌ {escape(piece_conflict_text(auto_deliveries, conflicts))}")
+            auto_deliveries[index]["items"] = items
+            auto_deliveries[index].pop("keyphrases", None)
         
         await throw_float_message(
             state=state,
@@ -167,14 +174,13 @@ async def handler_waiting_for_auto_delivery_message(message: types.Message, stat
         if len(message.text) <= 0:
             raise Exception("❌ Слишком короткий текст")
         
-        auto_deliveries = sett.get("auto_deliveries")
-        auto_deliveries[index]["message"] = message.text.splitlines()
-        sett.set("auto_deliveries", auto_deliveries)
+        with sett.edit("auto_deliveries") as auto_deliveries:
+            auto_deliveries[index]["message"] = message.text.splitlines()
         
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.deliv_page_float_text(f"✅ <b>Сообщение авто-выдачи</b> было успешно изменено на: <blockquote>{message.text}</blockquote>"),
+            text=templ.deliv_page_float_text(f"✅ <b>Сообщение авто-выдачи</b> было успешно изменено на: <blockquote>{esc(message.text)}</blockquote>"),
             reply_markup=templ.back_kb(calls.AutoDeliveryPage(index=index).pack())
         )
     except Exception as e:
@@ -196,9 +202,8 @@ async def handler_waiting_for_auto_delivery_goods_add(message: types.Message, st
 
         goods = await extract_lines(message)
 
-        auto_deliveries = sett.get("auto_deliveries")
-        auto_deliveries[index]["goods"].extend(goods)
-        sett.set("auto_deliveries", auto_deliveries)
+        with sett.edit("auto_deliveries") as auto_deliveries:
+            auto_deliveries[index]["goods"].extend(goods)
         
         await throw_float_message(
             state=state,

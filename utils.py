@@ -1,5 +1,4 @@
 import os
-import json
 import glob
 import time
 import pytz
@@ -21,7 +20,10 @@ from collections import Counter
 from playerokapi.account import Account
 from playerokapi.exceptions import BotCheckDetectedException, UnauthorizedError, RequestFailedError
 
-from settings import Settings as sett, set_json
+from settings import Settings as sett
+from core.storage import store, StorageWriteError
+from core.proxy import is_proxy_valid, normalize_proxy, mask_proxy, mask_host, parse_proxy, requests_proxies
+from core.text import mask_secrets
 from data import Data as data
 
 
@@ -37,16 +39,7 @@ def escape_html(text: str) -> str:
 
 
 def parse_date(date_str: str) -> datetime | None:
-    formats = [
-        "%d.%m.%Y",
-        "%d.%m.%y",
-        "%-d.%-m.%Y",
-        "%-d.%-m.%y",
-        "%-d.%m.%Y",
-        "%-d.%m.%y",
-        "%d.%-m.%Y",
-        "%d.%-m.%y",
-    ]
+    formats = ["%d.%m.%Y", "%d.%m.%y"] # strptime и так принимает 1.2.2025 — %-d он не понимает
     for fmt in formats:
         try:
             return datetime.strptime(date_str, fmt)
@@ -55,11 +48,10 @@ def parse_date(date_str: str) -> datetime | None:
     return None
 
 
-def get_event_next_time(last_time_iso, interval):
-    return (
-        datetime.fromisoformat(last_time_iso) + timedelta(seconds=interval)
-        if last_time_iso else datetime.now()
-    )
+def get_event_next_time(last_time, interval):
+    from core.schedule import to_timestamp
+    last_time = to_timestamp(last_time)
+    return datetime.fromtimestamp(last_time + interval) if last_time is not None else datetime.now()
 
 
 def parse_day_time(text: str) -> str | None:
@@ -132,9 +124,11 @@ def get_bump_next_switch(config: dict, now: datetime) -> datetime | None:
     return get_next_day_time(night["time_from"], now)
 
 
-def get_bump_next_time(config: dict, last_time_iso: str, now: datetime | None = None) -> datetime | None:
+def get_bump_next_time(config: dict, last_time: float | str | None, now: datetime | None = None) -> datetime | None:
+    from core.schedule import to_timestamp
     now = now or datetime.now()
-    last_time = datetime.fromisoformat(last_time_iso) if last_time_iso else datetime.min
+    last_time = to_timestamp(last_time)
+    last_time = datetime.fromtimestamp(last_time) if last_time is not None else datetime.min
 
     cursor = now
     for _ in range(1000):
@@ -227,32 +221,9 @@ def is_user_agent_valid(ua: str) -> bool:
     return all(c in allowed_chars for c in ua)
 
 
-def is_proxy_valid(proxy: str) -> bool:
-    ip_pattern = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
-    pattern_ip_port = re.compile(
-        rf'^{ip_pattern}\.{ip_pattern}\.{ip_pattern}\.{ip_pattern}:(\d+)$'
-    )
-    pattern_auth_ip_port = re.compile(
-        rf'^[^:@]+:[^:@]+@{ip_pattern}\.{ip_pattern}\.{ip_pattern}\.{ip_pattern}:(\d+)$'
-    )
-    match = pattern_ip_port.match(proxy)
-    if match:
-        port = int(match.group(1))
-        return 1 <= port <= 65535
-    match = pattern_auth_ip_port.match(proxy)
-    if match:
-        port = int(match.group(1))
-        return 1 <= port <= 65535
-    return False
-
-
 def is_proxy_working(proxy: str, test_url="https://playerok.com", timeout=30) -> bool:
-    proxies = {
-        "http": f"http://{proxy}",
-        "https": f"http://{proxy}"
-    }
     try:
-        response = requests.get(test_url, proxies=proxies, timeout=timeout)
+        response = requests.get(test_url, proxies=requests_proxies(proxy), timeout=timeout)
         return response.status_code < 404
     except Exception:
         return False
@@ -267,41 +238,6 @@ def is_url_valid(url):
     try:
         result = urlparse(url)
         return all([result.scheme, result.netloc])
-    except Exception:
-        return False
-
-
-def normalize_custom_api_url(cust_api_url: str) -> str:
-    if not (
-        cust_api_url.startswith("http://")
-        or cust_api_url.startswith("https://")
-    ):
-        cust_api_url = "https://" + cust_api_url
-    return cust_api_url.rstrip("/")
-
-
-def is_custom_api_url_working(cust_api_url: str) -> bool:
-    try:
-        config = sett.get("config")
-        token = config["telegram"]["api"]["token"]
-        proxy = config["telegram"]["api"]["proxy"]
-
-        if proxy:
-            proxies = {
-                "http": f"http://{proxy}",
-                "https": f"http://{proxy}",
-            }
-        else:
-            proxies = None
-
-        response = requests.get(
-            f"{normalize_custom_api_url(cust_api_url)}/bot{token}/getMe",
-            proxies=proxies,
-            timeout=30
-        )
-
-        data = response.json()
-        return data.get("ok", False) is True and data.get("result", {}).get("is_bot", False) is True
     except Exception:
         return False
 
@@ -536,6 +472,51 @@ def binding_title(entry, empty: str = "❌ Не указано") -> str:
     return empty
 
 
+def _binding_keys(entry) -> set:
+    keys = set()
+    for bound in binding_items(entry):
+        if bound.get("id"): keys.add(("id", bound["id"]))
+        if bound.get("slug"): keys.add(("slug", bound["slug"]))
+    return keys
+
+
+def bindings_overlap(a, b) -> bool:
+    if _binding_keys(a) & _binding_keys(b):
+        return True
+    names_a = [str(bound["name"]).lower() for bound in binding_items(a) if bound.get("name")]
+    names_b = [str(bound["name"]).lower() for bound in binding_items(b) if bound.get("name")]
+    phrases_a = [phrase.lower() for phrase in binding_phrases(a)]
+    phrases_b = [phrase.lower() for phrase in binding_phrases(b)]
+    if any(phrase in name for phrase in phrases_b for name in names_a):
+        return True
+    if any(phrase in name for phrase in phrases_a for name in names_b):
+        return True
+    # фраза внутри другой фразы — любой товар со второй попадёт под обе
+    return any(pa in pb or pb in pa for pa in phrases_a for pb in phrases_b)
+
+
+def piece_delivery_conflicts(entry, entries: list, skip: int | None = None) -> list[int]:
+    # у товара одна поштучная выдача, иначе покупатель получит по товару из каждой
+    return [
+        index for index, other in enumerate(entries or [])
+        if index != skip
+        and isinstance(other, dict)
+        and other.get("piece", False)
+        and bindings_overlap(entry, other)
+    ]
+
+
+def piece_conflict_text(entries: list, conflicts: list[int]) -> str:
+    title = binding_title(entries[conflicts[0]])
+    if len(title) > 60:
+        title = title[:57] + "..."
+    more = f" и ещё в {len(conflicts) - 1}" if len(conflicts) > 1 else ""
+    return (
+        f"Товар уже выдаётся поштучно в авто-выдаче «{title}»{more}. "
+        f"У одного товара может быть только одна поштучная авто-выдача"
+    )
+
+
 def _rebind_in_obj(obj, old_id: str, new: dict) -> int:
     changed = 0
     if isinstance(obj, dict):
@@ -571,13 +552,8 @@ def rebind_item(old_id: str, new: dict) -> int:
 
     for name in BINDING_SETTINGS:
         try:
-            settings = sett.get(name)
-            if settings is None:
-                continue
-            cnt = _rebind_in_obj(settings, old_id, payload)
-            if cnt:
-                sett.set(name, settings)
-                changed += cnt
+            with sett.edit(name) as settings:
+                changed += _rebind_in_obj(settings, old_id, payload)
         except Exception as e:
             logger.error(
                 f"{Fore.LIGHTRED_EX}Не удалось перепривязать товар в настройке "
@@ -589,17 +565,10 @@ def rebind_item(old_id: str, new: dict) -> int:
         pattern = os.path.join(root, modules_dir, "*", "module_settings", "*.json")
         for path in glob.glob(pattern):
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    settings = json.load(f)
-            except Exception:
+                with store.edit(path) as settings:
+                    changed += _rebind_in_obj(settings, old_id, payload)
+            except FileNotFoundError:
                 continue
-
-            try:
-                cnt = _rebind_in_obj(settings, old_id, payload)
-                if not cnt:
-                    continue
-                set_json(path, settings)
-                changed += cnt
             except Exception as e:
                 logger.error(
                     f"{Fore.LIGHTRED_EX}Не удалось перепривязать товар в {Fore.WHITE}{path}"
@@ -615,14 +584,6 @@ NOT_CONFIGURED_EXIT_DELAY = 60
 _console_queue: queue.Queue | None = None
 
 
-def normalize_proxy(proxy: str) -> str:
-    proxy = (proxy or "").strip()
-    if proxy.count(":") == 3 and "@" not in proxy:
-        ip, port, user, passwd = proxy.split(":")
-        proxy = f"{user}:{passwd}@{ip}:{port}"
-    return proxy
-
-
 def check_cookies(str_cookies: str) -> bool:
     if not is_cookies_valid(str_cookies):
         return False
@@ -634,7 +595,6 @@ def check_cookies(str_cookies: str) -> bool:
     return any(is_token_valid(cookies[name]) for name in ("token", "refresh") if cookies.get(name))
 
 
-_pl_cookies_lock = Lock()
 _pl_cookies_base: str | None = None # строка кук, с которой работает Account: заменять в конфиге можно только её
 
 
@@ -643,21 +603,13 @@ def save_pl_cookies(cookies: dict[str, str]):
     global _pl_cookies_base
     try:
         str_cookies = "; ".join(f"{k}={v}" for k, v in cookies.items())
-        with _pl_cookies_lock:
-            config = sett.get("config")
-            current = config["playerok"]["api"]["cookies"]
-            if current != str_cookies and _pl_cookies_base is not None and current != _pl_cookies_base:
+        with sett.edit("config") as config:
+            api = config["playerok"]["api"]
+            if api["cookies"] != str_cookies and _pl_cookies_base is not None and api["cookies"] != _pl_cookies_base:
                 return # пока бот работал, куки поменяли в Telegram — свои, от прошлой сессии, поверх не пишем
+            api["cookies"] = str_cookies
+            # базу двигаем внутри edit: иначе после сбоя записи или в соседнем потоке продление сочтут чужими куками
             _pl_cookies_base = str_cookies
-            if current == str_cookies:
-                return
-
-            from plbot.playerokbot import get_playerok_bot
-            plbot = get_playerok_bot()
-            if plbot and hasattr(plbot, "config"): # сначала снимок: bump_items пишет конфиг им целиком
-                plbot.config["playerok"]["api"]["cookies"] = str_cookies
-            config["playerok"]["api"]["cookies"] = str_cookies
-            sett.set("config", config)
     except Exception as e:
         logger.error(f"{Fore.LIGHTRED_EX}Не удалось сохранить обновлённые Cookie-данные Playerok: {Fore.WHITE}{e}")
 
@@ -710,13 +662,12 @@ def _send_session_ended(cookies: str):
 def create_pl_account() -> Account:
     global _pl_cookies_base
     api = sett.get("config")["playerok"]["api"]
-    with _pl_cookies_lock:
-        _pl_cookies_base = api["cookies"]
+    _pl_cookies_base = api["cookies"]
     account = Account(
         cookies=api["cookies"],
         user_agent=api["user_agent"],
         requests_timeout=api["requests_timeout"],
-        proxy=api["proxy"] or None,
+        proxy=normalize_proxy(api["proxy"]) or None,
         on_cookies_update=_on_legacy_cookies_update,
         on_session_ended=notify_pl_session_ended
     )
@@ -737,21 +688,12 @@ def _on_legacy_cookies_update(cookies: dict[str, str]):
         except Exception as e: logger.debug(f"Не удалось передать куки клиенту 2.0: {e}")
 
 
-def mask_proxy(proxy: str) -> str:
-    if not proxy:
-        return ""
-    address = proxy.split("@")[-1]
-    ip, _, port = address.partition(":")
-    parts = ip.split(".")
-    return ".".join(parts[:2] + ["*"] * len(parts[2:])) + (f":{port}" if port else "")
-
-
-def probe_telegram(token: str, proxy: str = "", custom_api_url: str = "", timeout: int = 15) -> tuple[str, str | None]:
-    from core.notify import api_base, proxies
+def probe_telegram(token: str, proxy: str = "", timeout: int = 15) -> tuple[str, str | None]:
+    from core.notify import API_URL, proxies
 
     try:
         response = requests.get(
-            f"{api_base(custom_api_url)}/bot{token}/getMe",
+            f"{API_URL}/bot{token}/getMe",
             proxies=proxies(proxy),
             timeout=(5, timeout)
         )
@@ -766,35 +708,18 @@ def probe_telegram(token: str, proxy: str = "", custom_api_url: str = "", timeou
     return "network", None
 
 
-def connect_telegram(token: str) -> tuple[str, str | None, tuple | None]:
-    api = sett.get("config")["telegram"]["api"]
-    configured = (api["proxy"], api["custom_api_url"])
-
-    candidates = []
-    for candidate in (configured, ("", configured[1]), (configured[0], ""), ("", "")):
-        if candidate not in candidates:
-            candidates.append(candidate)
+def connect_telegram(token: str) -> tuple[str, str | None, str | None]:
+    configured = sett.get("config")["telegram"]["api"]["proxy"]
+    candidates = [configured, ""] if configured else [""]
 
     unauthorized = False
-    for proxy, custom_api_url in candidates:
-        status, username = probe_telegram(token, proxy, custom_api_url)
+    for proxy in candidates:
+        status, username = probe_telegram(token, proxy)
         if status == "ok":
-            return status, username, (proxy, custom_api_url)
-        # 401 мог отдать и кривой прокси или воркер — токен считаем мёртвым, только если ни одно подключение не прошло
+            return status, username, proxy
+        # 401 мог отдать и кривой прокси — токен считаем мёртвым, только если ни одно подключение не прошло
         unauthorized = unauthorized or status == "unauthorized"
     return ("unauthorized" if unauthorized else "network"), None, None
-
-
-def _describe_fallback(configured: tuple, connection: tuple) -> str:
-    lost = []
-    if configured[0] and not connection[0]:
-        lost.append("прокси для Telegram")
-    if configured[1] and not connection[1]:
-        lost.append("кастомный URL Telegram API")
-    return (
-        f"Не отвечает {' и '.join(lost)} — бот подключился к Telegram без них. "
-        f"Замените их в настройках, иначе бот может потерять связь с Telegram"
-    )
 
 
 def _exit_not_configured(reason: str):
@@ -866,9 +791,8 @@ def _ask_token() -> str:
         token = _read_console()
 
         if is_tg_token_valid(token):
-            config = sett.get("config")
-            config["telegram"]["api"]["token"] = token
-            sett.set("config", config)
+            with sett.edit("config") as config:
+                config["telegram"]["api"]["token"] = token
             print_line(f"{Fore.YELLOW}Токен Telegram бота сохранён в конфиг")
             return token
         print_line(f"{Fore.LIGHTRED_EX}Похоже, вы ввели некорректный токен — проверьте формат и попробуйте ещё раз", logging.ERROR)
@@ -880,28 +804,48 @@ def _apply_console_connection(text: str):
 
     from core.console import print_line
 
-    config = sett.get("config")
     proxy = normalize_proxy(text)
     if is_proxy_valid(proxy):
-        config["telegram"]["api"]["proxy"] = proxy
-        sett.set("config", config)
+        with sett.edit("config") as config:
+            config["telegram"]["api"]["proxy"] = proxy
         print_line(f"{Fore.YELLOW}Прокси для Telegram сохранён в конфиг, проверяю подключение...")
         return
 
-    custom_api_url = normalize_custom_api_url(text)
-    if is_url_valid(custom_api_url) and "." in urlparse(custom_api_url).netloc:
-        config["telegram"]["api"]["custom_api_url"] = custom_api_url
-        sett.set("config", config)
-        print_line(f"{Fore.YELLOW}Кастомный URL Telegram API сохранён в конфиг, проверяю подключение...")
-        return
+    print_line(f"{Fore.LIGHTRED_EX}Это не похоже на прокси (user:pass@ip:port) — проверяю подключение как есть...", logging.WARNING)
 
-    print_line(f"{Fore.LIGHTRED_EX}Это не похоже ни на прокси (user:pass@ip:port), ни на URL — проверяю подключение как есть...", logging.WARNING)
+
+def _drop_custom_api_url():
+    # URL Telegram API (Cloudflare Worker) больше не поддерживается — убираем его из старых конфигов
+    url = None
+    try:
+        with sett.edit("config") as config:
+            url = config["telegram"]["api"].pop("custom_api_url", None)
+    except StorageWriteError:
+        pass # store держит значение в памяти и сам повторит запись
+    if url:
+        _warn_custom_api_url_dropped()
+
+
+def _warn_custom_api_url_dropped():
+    from core import bootreport
+    from core.console import print_line
+
+    note = (
+        "URL Telegram API (Cloudflare Worker) больше не поддерживается и убран из настроек. "
+        "Если Telegram заблокирован, укажите прокси для Telegram"
+    )
+    bootreport.add_note(note)
+    if logging.getLogger().handlers:
+        logger.warning(f"{Fore.LIGHTYELLOW_EX}{note}")
+    else: # `setup` из install.sh зовёт без логгера — иначе warning ещё раз вылезет сырым в stderr
+        print_line(f"{Fore.LIGHTYELLOW_EX}{note}", logging.WARNING)
 
 
 def configure_telegram() -> str:
     from core import notify, bootreport
     from core.console import print_line, print_panel, show_prompt, hide_prompt
 
+    _drop_custom_api_url()
     tty = sys.stdin.isatty()
     attempt = 0
 
@@ -913,15 +857,16 @@ def configure_telegram() -> str:
                 _exit_not_configured("Бот не настроен: не указан токен Telegram бота.")
             token = _ask_token()
 
-        status, username, connection = connect_telegram(token)
+        status, username, proxy = connect_telegram(token)
 
         if status == "ok":
             hide_prompt() # подключились — приглашение ввести прокси больше не нужно
-            api = sett.get("config")["telegram"]["api"]
-            configured = (api["proxy"], api["custom_api_url"])
-            notify.set_connection(*connection)
-            if connection != configured:
-                note = _describe_fallback(configured, connection)
+            notify.set_connection(proxy)
+            if proxy != sett.get("config")["telegram"]["api"]["proxy"]:
+                note = (
+                    "Не отвечает прокси для Telegram — бот подключился к Telegram без него. "
+                    "Замените его в настройках, иначе бот может потерять связь с Telegram"
+                )
                 logger.warning(f"{Fore.LIGHTYELLOW_EX}{note}")
                 bootreport.add_note(note)
             logger.info(f"{Fore.LIGHTYELLOW_EX}Telegram бот @{username} успешно подключён.")
@@ -944,13 +889,13 @@ def configure_telegram() -> str:
         attempt += 1
         print_line(
             f"{Fore.LIGHTRED_EX}Не удалось подключиться к Telegram{Fore.RESET} (попытка {attempt}) — повторю через {delay} сек. "
-            f"{Fore.LIGHTBLACK_EX}Если вы в России — Telegram нужно подключать через прокси или URL Telegram API (Cloudflare Worker)",
+            f"{Fore.LIGHTBLACK_EX}Если вы в России — Telegram нужно подключать через прокси",
             logging.WARNING
         )
         if tty:
             print_panel(
                 "✎ Можно не ждать",
-                "Введите прокси для Telegram (user:pass@ip:port)\nили URL Telegram API и нажмите Enter",
+                "Введите прокси для Telegram (user:pass@ip:port) и нажмите Enter",
                 color="yellow"
             )
             text = _read_console(timeout=delay)
@@ -967,7 +912,7 @@ def print_owner_link(bot_username: str):
     if get_signed_users():
         return
 
-    from core.console import print_panel
+    from core.console import print_panel, flush_console
 
     link = get_owner_link(bot_username)
     body = (
@@ -978,6 +923,7 @@ def print_owner_link(bot_username: str):
         body += f"\n{Fore.LIGHTBLACK_EX}Или войдите в бота со своим старым паролем — сработает один раз."
     # печатаем мимо логгера: latest.log пересылают разработчику, а по ссылке можно стать владельцем
     print_panel(f"{Fore.CYAN}🔗 Откройте Telegram бота", body, color="bright_cyan", width=80)
+    flush_console() # консоль пишет свой поток — иначе ссылка встала бы над рамкой
     print(f"\n  {Fore.LIGHTWHITE_EX}{link}{Fore.RESET}\n") # вне рамки: перенос внутри неё ломает копирование ссылки
 
 
@@ -994,8 +940,18 @@ class FutureTimeout(Exception):
     pass
 
 
+_hung_thread: Thread | None = None
+
+
 def _run_with_timeout(func, timeout: float):
     # daemon-поток, а не ThreadPoolExecutor: зависший запрос не должен держать выход из бота по Ctrl+C
+    global _hung_thread
+    deadline = time.monotonic() + timeout
+    hung = _hung_thread # прошлый вызов ещё висит и держит шлюз запросов — новый ждал бы его же, поэтому не плодим потоки
+    if hung is not None:
+        hung.join(timeout)
+        if hung.is_alive():
+            raise FutureTimeout()
     result = {}
 
     def target():
@@ -1006,8 +962,9 @@ def _run_with_timeout(func, timeout: float):
 
     thread = Thread(target=target, daemon=True)
     thread.start()
-    thread.join(timeout)
+    thread.join(max(deadline - time.monotonic(), 1))
     if thread.is_alive():
+        _hung_thread = thread
         raise FutureTimeout()
     if "error" in result:
         raise result["error"]
@@ -1016,7 +973,7 @@ def _run_with_timeout(func, timeout: float):
 
 def is_proxy_alive(proxy: str, url: str = "https://playerok.com", timeout: int = 15) -> bool:
     try:
-        requests.get(url, proxies={"http": f"http://{proxy}", "https": f"http://{proxy}"}, timeout=(10, timeout))
+        requests.get(url, proxies=requests_proxies(proxy), timeout=(10, timeout))
         return True # любой ответ сайта — значит прокси жив, даже если сам Playerok отдал 5xx
     except Exception:
         return False
@@ -1052,12 +1009,14 @@ def diagnose_playerok() -> dict | None:
         return {"code": "server", "text": f"Playerok временно не отвечает (ошибка {e.status_code})", "transient": True}
     except Exception as e:
         reason = str(e).strip()
-        if api["proxy"]: # в тексте ошибки бывает адрес прокси, иногда вместе с логином и паролем
-            host = api["proxy"].split("@")[-1].split(":")[0]
-            reason = reason.replace(api["proxy"], mask_proxy(api["proxy"]))
-            if "@" in api["proxy"]:
-                reason = reason.replace(api["proxy"].split("@")[0], "***")
-            reason = reason.replace(host, mask_proxy(host))
+        proxy = parse_proxy(api["proxy"])
+        if proxy: # в тексте ошибки бывает адрес прокси, иногда вместе с логином и паролем
+            if proxy.user:
+                reason = reason.replace(f"{proxy.user}:{proxy.password}", "***")
+            reason = reason.replace(proxy.host, mask_host(proxy.host))
+        elif api["proxy"].strip(): # формат не разобрали (socks и т.п.) — строку прокси целиком не показываем
+            reason = reason.replace(api["proxy"].strip(), "***")
+        reason = mask_secrets(reason)
         reason = escape(reason[:200]) or type(e).__name__
         return {"code": "network", "text": f"Не удалось подключиться к Playerok: {reason}", "transient": True}
 
@@ -1066,18 +1025,33 @@ def diagnose_playerok() -> dict | None:
     return None
 
 
+def _order_date(order) -> datetime | None:
+    try: moment = datetime.fromisoformat(str(order["date"]))
+    except (KeyError, TypeError, ValueError): return None
+    return moment if moment.tzinfo else pytz.timezone("Europe/Moscow").localize(moment)
+
+
 def get_stats():
-    cached_orders = data.get("cached_orders")
+    cached_orders = data.get("cached_orders") or {}
 
     now = datetime.now(pytz.timezone("Europe/Moscow"))
     day_ago = now - timedelta(days=1)
     week_ago = now - timedelta(days=7)
     month_ago = now - timedelta(days=30)
 
-    day_orders = [o for o in cached_orders.values() if datetime.fromisoformat(o["date"]) >= day_ago]
-    week_orders = [o for o in cached_orders.values() if datetime.fromisoformat(o["date"]) >= week_ago]
-    month_orders = [o for o in cached_orders.values() if datetime.fromisoformat(o["date"]) >= month_ago]
-    all_orders = list(cached_orders.values())
+    orders = []
+    for o in cached_orders.values():
+        date = _order_date(o) if isinstance(o, dict) else None
+        if date is None or not isinstance(o.get("status"), str):
+            continue # битая запись (ручная правка, импорт) не роняет всю статистику
+        if not isinstance(o.get("price"), (int, float)):
+            o = {**o, "price": 0}
+        orders.append((date, o))
+
+    day_orders = [o for date, o in orders if date >= day_ago]
+    week_orders = [o for date, o in orders if date >= week_ago]
+    month_orders = [o for date, o in orders if date >= month_ago]
+    all_orders = [o for _, o in orders]
 
     day_active = [o for o in day_orders if not o["status"].startswith("CONFIRMED") and not o["status"].startswith("ROLLED_BACK")]
     week_active = [o for o in week_orders if not o["status"].startswith("CONFIRMED") and not o["status"].startswith("ROLLED_BACK")]
@@ -1099,10 +1073,10 @@ def get_stats():
     month_profit = round(sum(o["price"] for o in month_orders if o["status"].startswith("CONFIRMED")), 2)
     all_profit = round(sum(o["price"] for o in all_orders if o["status"].startswith("CONFIRMED")), 2)
 
-    day_best = Counter(o["item_name"] for o in day_orders).most_common(1)[0][0] if day_orders else "-"
-    week_best = Counter(o["item_name"] for o in week_orders).most_common(1)[0][0] if day_orders else "-"
-    month_best = Counter(o["item_name"] for o in month_orders).most_common(1)[0][0] if day_orders else "-"
-    all_best = Counter(o["item_name"] for o in all_orders).most_common(1)[0][0] if day_orders else "-"
+    day_best = Counter(o.get("item_name") or "-" for o in day_orders).most_common(1)[0][0] if day_orders else "-"
+    week_best = Counter(o.get("item_name") or "-" for o in week_orders).most_common(1)[0][0] if week_orders else "-"
+    month_best = Counter(o.get("item_name") or "-" for o in month_orders).most_common(1)[0][0] if month_orders else "-"
+    all_best = Counter(o.get("item_name") or "-" for o in all_orders).most_common(1)[0][0] if all_orders else "-"
 
     return {
         "day": {

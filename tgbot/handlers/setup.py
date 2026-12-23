@@ -94,7 +94,7 @@ async def open_home(message: types.Message, state: FSMContext, welcome: bool = F
         text = templ.menu_text()
         if welcome:
             text = templ.owner_welcome_text() + "\n\n" + text
-        return await throw_float_message(state=state, message=message, text=text, reply_markup=templ.menu_kb(), send=True)
+        return await throw_float_message(state=state, message=message, text=text, reply_markup=templ.menu_kb(message.chat.id), send=True)
 
     problem = startup.get_problem() or {}
     if problem.get("code") == "no_cookies": # свежая установка — ведём по шагам
@@ -158,9 +158,8 @@ async def _is_command(message: types.Message, state: FSMContext) -> bool:
 
 
 def _set_api(key: str, value: str):
-    config = sett.get("config")
-    config["playerok"]["api"][key] = value
-    sett.set("config", config)
+    with sett.edit("config") as config:
+        config["playerok"]["api"][key] = value
 
 
 @router.callback_query(F.data == "setup_open")
@@ -252,6 +251,17 @@ async def handler_setup_proxy(message: types.Message, state: FSMContext):
 
     _set_api("proxy", proxy)
     await _next_step(message, state, "proxy")
+
+
+@router.message(StateFilter(states.SetupStates), ~F.text) # текст (и /restart) разбирают хендлеры шагов
+async def handler_setup_wrong_input(message: types.Message, state: FSMContext):
+    # стикер или фото вместо текста на шаге настройки — повторяем вопрос, а не проваливаемся в «бот уже запущен»
+    current = await state.get_state()
+    if current == states.SetupStates.waiting_for_user_agent.state:
+        return await ask_user_agent(message, state, error="❌ Отправьте User Agent текстом")
+    if current == states.SetupStates.waiting_for_proxy.state:
+        return await ask_proxy(message, state, error="❌ Отправьте прокси текстом")
+    await render_setup(message, state)
 
 
 @router.message(StateFilter(None))

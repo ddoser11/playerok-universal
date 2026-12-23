@@ -6,25 +6,33 @@ from datetime import datetime, timedelta
 from playerokapi.types import Chat, ChatMessage, UserTypes
 from playerokapi.enums import ChatTypes, ItemDealStatuses
 
+from core.text import esc
 from .. import callback_datas as calls
+
+
+def chat_title(chat: Chat | None) -> str:
+    from plbot.playerokbot import get_playerok_bot as plbot
+    acc = getattr(plbot(), "account", None)
+    chat_type = getattr(chat, "type", None)
+    if chat_type == ChatTypes.PM:
+        user = next((u for u in chat.users or [] if acc is None or u.id != acc.id), None)
+        return f"👤 {esc(user.username)}" if user else "👤 Чат"
+    if chat_type == ChatTypes.NOTIFICATIONS:
+        return "🔔 Уведомления"
+    if chat_type == ChatTypes.SUPPORT:
+        return "🛡️ Поддержка"
+    return "Чат"
 
 
 def chat_text(chat: Chat, msgs: list[ChatMessage]):
     from plbot.playerokbot import get_playerok_bot as plbot
     acc = plbot().account
-    
-    if chat.type == ChatTypes.PM:
-        user = next((u for u in chat.users if u.id != acc.id), None) if chat.users else None
-        chat_name = f"👤 {user.username}"
-    elif chat.type == ChatTypes.NOTIFICATIONS:
-        chat_name = "🔔 Уведомления"
-    elif chat.type == ChatTypes.SUPPORT:
-        chat_name = "🛡️ Поддержка"
+    chat_name = chat_title(chat)
 
     msgs_frmtd = ""
     for msg in msgs:
         if msg.user and msg.user.username:
-            username = f"👤 {msg.user.username}" if msg.user.role == UserTypes.USER else msg.user.username
+            username = f"👤 {esc(msg.user.username)}" if msg.user.role == UserTypes.USER else esc(msg.user.username)
             if msg.user.id == acc.id:
                 username = username + " (Вы)"
         else:
@@ -48,14 +56,14 @@ def chat_text(chat: Chat, msgs: list[ChatMessage]):
                 elif msg.deal.status == ItemDealStatuses.HAS_PROBLEM:
                     msg_text = f'<a href="https://playerok.com/deal/{msg.deal.id}"><i>*Покупатель сообщил о проблеме*</i></a>'
             elif msg.text:
-                msg_text = msg.text
+                msg_text = esc(msg.text)
             elif not all((msg.text, msg.images)):
                 msg_text = "<i>*Без сообщения*</i>"
             
             if msg.images:
                 imgs = []
                 for i, file in enumerate(msg.images, start=1):
-                    imgs.append(f'<a href="{file.url}">*Изображение {i}*</a>')
+                    imgs.append(f'<a href="{esc(file.url)}">*Изображение {i}*</a>')
                 msg_text = ", ".join(imgs) + ((" " + msg_text) if msg_text else "")
 
             iso_dt = msg.created_at
@@ -103,18 +111,11 @@ def chat_kb(chat: Chat, last_page=0):
     return kb
 
 
-def chat_float_text(chat: Chat, placeholder):
-    from plbot.playerokbot import get_playerok_bot as plbot
-    acc = plbot().account
-    
-    if chat.type == ChatTypes.PM:
-        user = next((u for u in chat.users if u.id != acc.id), None) if chat.users else None
-        chat_name = f"👤 {user.username}"
-    elif chat.type == ChatTypes.NOTIFICATIONS:
-        chat_name = "🔔 Уведомления"
-    elif chat.type == ChatTypes.SUPPORT:
-        chat_name = "🛡️ Поддержка"
-        
+def chat_float_text(chat: Chat | None, placeholder=None):
+    if placeholder is None: # chat_float_text(ошибка) — чат ещё не загрузили
+        chat, placeholder = None, chat
+    chat_name = chat_title(chat)
+
     txt = textwrap.dedent(f"""
         <b>💬 {chat_name}</b>
         \n{placeholder}

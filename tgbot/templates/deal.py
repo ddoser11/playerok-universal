@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from playerokapi.types import ItemDeal
 from playerokapi.enums import ItemDealDirections, ItemDealStatuses, MessageTemplateTypes
 
+from core.text import esc
 from .. import callback_datas as calls
 
 
@@ -17,7 +18,8 @@ def deal_text(deal: ItemDeal):
     username += " (Вы)" if deal.user.id == acc.id else ""
 
     item_name = deal.item.name
-    item_image = deal.item.attachments[0].url
+    item_image = deal.item.attachments[0].url if deal.item.attachments else None
+    image_link = f' <a href="{esc(item_image)}">(Изображение)</a>' if item_image else ""
     item_price = deal.item.price
 
     status_sym, status_str = "❔", "Неизвестен"
@@ -43,12 +45,12 @@ def deal_text(deal: ItemDeal):
     if deal.item.data_fields:
         data_str = "<b>💾 Данные:</b>"
         for df in deal.item.data_fields:
-            data_str += f"\n・ <b>{df.label}:</b> {df.value}"
+            data_str += f"\n・ <b>{esc(df.label)}:</b> {esc(df.value)}"
     
     problem = ""
     if deal.has_problem and deal.status_description:
-        title, text = deal.status_description.split("\n\n")
-        status_desc_str = f"<b>{title}</b>\n{text}"
+        title, _, text = deal.status_description.partition("\n\n") # блоков бывает не ровно два
+        status_desc_str = f"<b>{esc(title)}</b>\n{esc(text)}" if text else esc(title)
         problem = f"\n\n<b>🤬 Проблема:</b> <blockquote>{status_desc_str}</blockquote>"
 
     iso_dt = deal.created_at
@@ -60,8 +62,8 @@ def deal_text(deal: ItemDeal):
     
     txt = textwrap.dedent(f"""
         <b>📄📋 Страница сделки</b>
-        \n<b>👤 Покупатель:</b> {username}\n<b>🏷️ Статус:</b> {status_str}
-        \n<b>🛍️ Товар:</b> {item_name} <a href="{item_image}">(Изображение)</a>\n<b>💰 Цена:</b> {item_price}₽ {problem}
+        \n<b>👤 Покупатель:</b> {esc(username)}\n<b>🏷️ Статус:</b> {status_str}
+        \n<b>🛍️ Товар:</b> {esc(item_name)}{image_link}\n<b>💰 Цена:</b> {item_price}₽ {problem}
         \n{data_str}
         \n<b>📅 Дата создания:</b> {date}
     """)
@@ -131,6 +133,17 @@ def deal_kb(deal: ItemDeal, last_page=0):
 
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     return kb
+
+
+DEAL_STATUS_CONFIRM = {
+    "ROLLED_BACK": "📦 Оформить <b>возврат</b> по сделке? Деньги вернутся покупателю, отменить это нельзя",
+    "SENT": "☑️ Подтвердить, что вы <b>выполнили</b> сделку? Отменить это нельзя",
+    "CONFIRMED": "☑️ Подтвердить <b>получение</b> по покупке? Деньги уйдут продавцу, отменить это нельзя",
+}
+
+
+def deal_status_confirm_text(st: str) -> str:
+    return DEAL_STATUS_CONFIRM.get(st, "❓ Изменить статус сделки? Отменить это нельзя")
 
 
 def deal_float_text(placeholder):        

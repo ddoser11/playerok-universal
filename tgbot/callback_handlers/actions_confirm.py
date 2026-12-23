@@ -6,10 +6,13 @@ from aiogram.fsm.context import FSMContext
 from playerokapi.enums import PriorityTypes
 from settings import Settings as sett
 
+from core.text import esc
+
 from .. import templates as templ
 from .. import callback_datas as calls
 from .. import states as states
 from ..helpful import throw_float_message, require_state_item
+from ..helpful import pl_call, pl_account
 from .navigation import *
 
 
@@ -67,7 +70,8 @@ async def callback_confirm_bump_items(callback: CallbackQuery, state: FSMContext
             f"\n\n<blockquote>⚠️ Будут подняты <b>{scope}</b> — сразу и без учёта позиции, "
             "даже если товар уже в топе. За каждое поднятие списываются деньги.</blockquote>"
         ),
-        reply_markup=templ.confirm_kb("bump_items", calls.MenuNavigation(to="bump").pack())
+        reply_markup=templ.confirm_kb("bump_items", calls.MenuNavigation(to="bump").pack()),
+        callback=callback
     )
 
 
@@ -78,7 +82,8 @@ async def callback_confirm_withdrawal(callback: CallbackQuery, state: FSMContext
         state=state,
         message=callback.message, 
         text=templ.withdrawal_float_text("✔️ Подтвердите <b>вывод средств</b>:"), 
-        reply_markup=templ.confirm_kb("request_withdrawal", calls.MenuNavigation(to="withdrawal").pack())
+        reply_markup=templ.confirm_kb("request_withdrawal", calls.MenuNavigation(to="withdrawal").pack()),
+        callback=callback
     )
 
 
@@ -92,7 +97,7 @@ async def callback_confirm_publish_item(callback: CallbackQuery, callback_data: 
         statuses = data.get("item_pr_statuses") or []
 
         status_id = callback_data.st_id
-        await state.update_data(item_pr_status_id=status_id)
+        await state.update_data(item_pr_status_id=status_id, item_pr_status_item=item.id)
 
         status = next((st for st in statuses if st.id == status_id), None)
         if not status:
@@ -104,13 +109,14 @@ async def callback_confirm_publish_item(callback: CallbackQuery, callback_data: 
             message=callback.message, 
             text=templ.item_float_text(
                 "✔️ Подтвердите <b>публикацию товара</b>:"
-                f"\n\n・ <b>Товар:</b> {item.name}"
+                f"\n\n・ <b>Товар:</b> {esc(item.name)}"
                 f"\n・ <b>Приоритет:</b> {status_str}"
             ), 
             reply_markup=templ.confirm_kb(
                 confirm_cb=calls.PublishItem(id=item.id).pack(), 
                 cancel_cb=calls.ItemPage(id=item.id).pack()
-            )
+            ),
+            callback=callback
         )
     except Exception as e:
         await throw_float_message(
@@ -131,23 +137,23 @@ async def callback_confirm_raise_item(callback: CallbackQuery, state: FSMContext
         item = require_state_item(data)
 
         from plbot.playerokbot import get_playerok_bot as plbot
-        pr_statuses = plbot().account.get_item_priority_statuses(item.id, item.raw_price)
+        pr_statuses = await pl_call(pl_account().get_item_priority_statuses, item.id, item.raw_price)
         
         prem_st = next((st for st in pr_statuses if st.price > 0), None)
         if not prem_st:
             raise Exception("❌ Playerok не вернул премиум статус для этого товара")
-        await state.update_data(item_pr_status_id=prem_st.id)
+        await state.update_data(item_pr_status_id=prem_st.id, item_pr_status_item=item.id)
 
         if item.priority == PriorityTypes.DEFAULT:
             text = (
                 "✔️ Подтвердите <b>повышение приоритета</b>:"
-                f"\n\n・ <b>Товар:</b> {item.name}"
+                f"\n\n・ <b>Товар:</b> {esc(item.name)}"
                 f"\n・ <b>Приоритет:</b> Премиум ({prem_st.price}₽)"
             )
         else:
             text = (
                 "✔️ Подтвердите <b>поднятие товара</b>:"
-                f"\n\n・ <b>Товар:</b> {item.name}"
+                f"\n\n・ <b>Товар:</b> {esc(item.name)}"
                 f"\n・ <b>Стоимость:</b> {prem_st.price}₽"
             )
 
@@ -158,7 +164,8 @@ async def callback_confirm_raise_item(callback: CallbackQuery, state: FSMContext
             reply_markup=templ.confirm_kb(
                 calls.IncreaseItemPriority(id=item.id).pack(), 
                 calls.ItemPage(id=item.id).pack()
-            )
+            ),
+            callback=callback
         )
     except Exception as e:
         await throw_float_message(
@@ -182,12 +189,13 @@ async def callback_confirm_delete_item(callback: CallbackQuery, state: FSMContex
             message=callback.message, 
             text=templ.item_float_text(
                 "✔️ Подтвердите <b>удаление товара</b>:"
-                f"\n\n・ <b>Товар:</b> {item.name}"
+                f"\n\n・ <b>Товар:</b> {esc(item.name)}"
             ), 
             reply_markup=templ.confirm_kb(
                 confirm_cb=calls.DeleteItem(id=item.id).pack(), 
                 cancel_cb=calls.ItemPage(id=item.id).pack()
-            )
+            ),
+            callback=callback
         )
     except Exception as e:
         await throw_float_message(
