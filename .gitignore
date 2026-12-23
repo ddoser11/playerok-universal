@@ -1,0 +1,5 @@
+/bot_data/
+/bot_settings/
+/logs/
+__pycache__/
+/modules/*/module_settings/
