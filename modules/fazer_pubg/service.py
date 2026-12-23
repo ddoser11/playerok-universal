@@ -21,6 +21,15 @@ log = logging.getLogger("universal.fazer_pubg")
 PLAYEROK_FIELD_ID = "1ee447d5-4362-6760-9bfb-8e2ccfee79e0"
 PROMPT = "Напишите ваш игровой ID PUBG Mobile для отправки UC. Отправьте только цифры одним сообщением."
 CORRECTION = "Не удалось отправить UC. Проверьте ваш игровой ID PUBG Mobile и отправьте его ещё раз одним сообщением, только цифрами."
+DEFAULT_MESSAGE = """✅ Ваш заказ успешно выполнен!
+
+💎 Начислено: {quantity} UC
+
+Пожалуйста, проверьте поступление валюты и подтвердите получение заказа на Playerok.
+
+Будем благодарны за положительный отзыв ❤️
+
+Спасибо за покупку! Ждём вас снова!"""
 DEFAULT = {"enabled": False, "items": [], "catalog": {}, "since": 0}
 
 
@@ -292,7 +301,8 @@ class Pubg:
                 if not updated or updated.status != DealStatus.SENT:
                     raise Retry()
             self.change(job, "done")
-            self.bot.send_message(job["chat"], f"✅ Начислено {delivered} UC. Спасибо за покупку!", max_attempts=1)
+            template = self.config().get("message") or DEFAULT_MESSAGE
+            self.bot.send_message(job["chat"], template.replace("{quantity}", str(delivered)), max_attempts=1)
 
     def process(self, job, stop):
         if job["state"] == "asking":

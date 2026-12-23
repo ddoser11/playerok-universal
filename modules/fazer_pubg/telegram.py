@@ -12,11 +12,12 @@ from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, Inlin
 from core import access
 from tgbot.helpful import resolve_item_lines, throw_float_message
 from .provider import AUTO, Provider, Review, field_key, uc_packages, split_uc
-from .service import pubg
+from .service import DEFAULT_MESSAGE, pubg
 
 
 class PubgStates(StatesGroup):
     lot = State()
+    message = State()
 
 
 def owner(event):
@@ -65,6 +66,7 @@ async def home(message, state, note=""):
         [("💎 Выбрать пакеты", "catalog"), ("💰 Баланс", "balance")],
         [("➕ Добавить товар", "add"), ("🛍 Товары", "lots")],
         [("📋 Заказы", "jobs"), ("⚠️ Вручную", "manual")],
+        [("💬 Сообщение после выдачи", "message")],
         [("⏸ Приостановить" if cfg["enabled"] else "▶️ Включить", "toggle")],
     ])
 
@@ -94,6 +96,17 @@ async def navigate(callback, state):
     draft = data.get("pubg_draft") or {}
     cfg = pubg.config()
     try:
+        if action == "message":
+            await state.set_state(PubgStates.message)
+            text = ("<b>💬 Сообщение после выдачи</b>\n\n"
+                    + escape(cfg.get("message") or DEFAULT_MESSAGE)
+                    + "\n\nОтправьте новый текст до 1000 символов. Вместо <code>{quantity}</code> "
+                      "бот подставит общее количество UC в заказе.")
+            return await show(callback, state, text, [[("Вернуть стандартный текст", "reset_message")]])
+        if action == "reset_message":
+            with pubg.edit() as current:
+                current.pop("message", None)
+            return await home(callback, state, "Стандартный текст восстановлен.")
         if action == "balance":
             result = await asyncio.to_thread(Provider().request, "balance")
             return await home(callback, state, f"Баланс · {result['balance']} USD")
@@ -178,3 +191,13 @@ async def add_lot(message, state):
     plan = " + ".join(f"{n} × {count}" for n, count in Counter(parts).items())
     await show(message, state, f"<b>{escape(item['name'])}</b>\n{total} UC = {plan}\n"
                "Каждая продажа оплачивается с баланса FazerCards.", [[("Сохранить товар", "save_lot")]])
+
+
+@router.message(PubgStates.message, F.text, ~F.text.startswith("/"))
+async def set_message(message, state):
+    text = message.text.strip()
+    if not text or len(text) > 1000:
+        return await show(message, state, "Отправьте от 1 до 1000 символов.")
+    with pubg.edit() as cfg:
+        cfg["message"] = text
+    await home(message, state, "Сообщение после выдачи сохранено.")

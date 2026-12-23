@@ -137,6 +137,32 @@ class PubgTests(unittest.TestCase):
         self.assertEqual(self.api.buy.call_count, 3)
         self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
 
+        self.bot.send_message.assert_called_once_with(
+            "chat", telegram.DEFAULT_MESSAGE.replace("{quantity}", "180"), max_attempts=1)
+
+    def test_custom_message(self):
+        state = AsyncMock()
+        with patch.object(telegram, "show", new_callable=AsyncMock):
+            asyncio.run(telegram.set_message(Obj(text="Готово!\n{quantity} UC ❤️"), state))
+        pubg.initialize()
+        self.begin("5123456789")
+        self.tick()
+        self.tick()
+        self.bot.send_message.assert_called_once_with("chat", "Готово!\n180 UC ❤️", max_attempts=1)
+
+    def test_message_editor(self):
+        state = AsyncMock()
+        state.get_data.return_value = {"pubg_token": "test"}
+        with patch.object(telegram, "show", new_callable=AsyncMock) as show:
+            asyncio.run(telegram.set_message(Obj(text="<текст> & {quantity}"), state))
+            asyncio.run(telegram.navigate(Obj(data="pubg:test:message"), state))
+            self.assertIn("&lt;текст&gt; &amp; {quantity}", show.call_args.args[2])
+            asyncio.run(telegram.set_message(Obj(text="x" * 1001), state))
+            self.assertEqual(pubg.config()["message"], "<текст> & {quantity}")
+            asyncio.run(telegram.navigate(Obj(data="pubg:test:reset_message"), state))
+            self.assertNotIn("message", pubg.config())
+            self.assertTrue(pubg.config()["enabled"])
+
     def test_ignore_unrelated(self):
         self.begin()
         self.reply("123", user="other")
