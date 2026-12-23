@@ -9,6 +9,22 @@ from urllib.parse import quote
 import requests
 
 
+RESERVE = "pubg_mobile_reserve"
+
+
+def reserve_packages(catalog):
+    if catalog["category_id"] != RESERVE or field_key(catalog["fields"]) != "player_id":
+        raise Review("Проверьте категорию и поле Player ID в Reserve.")
+    packages = {}
+    for value in ("60", "325"):
+        matches = [o for o in catalog["offers"] if o["offer_id"] == value + "_uc"
+                   and o["name"].strip().upper() == value + " UC"]
+        if len(matches) != 1:
+            raise Review(f"Не найден однозначный пакет {value} UC в Reserve.")
+        packages[value] = matches[0]
+    return packages
+
+
 class Retry(Exception):
     def __init__(self, seconds=15):
         self.seconds = seconds
@@ -74,7 +90,7 @@ class Provider:
 
     def games(self):
         return [g for g in self.request("topups/validate-id")["items"]
-                if "pubg" in g["name"].lower()]
+                if "pubg" in g["name"].lower() and g["category_id"] != "pubg_new_state"]
 
     def catalog(self, category):
         data = self.request("topups/offers", params={"category_id": category})
@@ -93,11 +109,22 @@ class Provider:
             raise Review("Не удалось однозначно проверить ID.")
         return True
 
+    def check_setup(self, config):
+        games = [g for g in self.games() if g["category_id"] == config["category"]]
+        if len(games) != 1 or field_key(games[0]["fields"]) != config["validate_key"]:
+            raise Review("Проверка ID недоступна или её поля изменились. Проверьте категорию.")
+        self.prepare(config, [])
+
     def prepare(self, config, parts):
         data = self.catalog(config["category"])
         if field_key(data["fields"]) != config["order_key"]:
             raise Review("Изменились поля пополнения.")
         offers = {o["offer_id"]: o for o in data["offers"] if o["offer_id"]}
+        if config["category"] == RESERVE:
+            expected = reserve_packages(data)
+            if any(config["offers"][size]["offer_id"] != offer["offer_id"]
+                   for size, offer in expected.items()):
+                raise Review("Выберите пакеты Reserve заново.")
         total = Decimal(0)
         for size in parts:
             saved = config["offers"][str(size)]

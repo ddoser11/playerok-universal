@@ -259,3 +259,21 @@ class PubgTests(unittest.TestCase):
         from .provider import Review
         with self.assertRaises(Review):
             api.prepare(cfg, [60, 60, 60])
+
+    def test_reserve_mapping(self):
+        from .provider import RESERVE, Review, reserve_packages
+        catalog = dict(category_id=RESERVE, fields=[dict(key="player_id", type="text")],
+                       offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in (660, 325, 60)])
+        packages = reserve_packages(catalog)
+        self.assertEqual([o["offer_id"] for o in packages.values()], ["60_uc", "325_uc"])
+        catalog["offers"].pop()
+        with self.assertRaises(Review):
+            reserve_packages(catalog)
+
+    def test_no_cross_category_validation(self):
+        from .provider import RESERVE, Review
+        with patch("modules.fazer_pubg.provider.key", return_value="test"):
+            api = Provider()
+        api.games = Mock(return_value=[dict(category_id="pubg_mobile_auto")])
+        with self.assertRaises(Review):
+            api.check_setup({"category": RESERVE, "validate_key": "player_id"})

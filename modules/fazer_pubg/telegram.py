@@ -10,7 +10,7 @@ from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, Inlin
 
 from core import access
 from tgbot.helpful import resolve_item_lines, throw_float_message
-from .provider import Provider, Review, field_key, split_uc
+from .provider import RESERVE, Provider, Review, field_key, reserve_packages, split_uc
 from .service import pubg
 
 
@@ -103,7 +103,7 @@ async def navigate(callback, state):
             if not cfg["enabled"]:
                 if not cfg["catalog"] or not cfg["items"]:
                     return await home(callback, state, "Сначала выберите пакеты и добавьте товар.")
-                await asyncio.to_thread(Provider().prepare, cfg["catalog"], [])
+                await asyncio.to_thread(Provider().check_setup, cfg["catalog"])
             with pubg.edit() as current:
                 current["enabled"] = not cfg["enabled"]
                 if current["enabled"]:
@@ -125,6 +125,13 @@ async def navigate(callback, state):
             offers = [o for o in catalog["offers"] if o.get("offer_id")]
             draft = dict(category=category, name=game["name"], validate_key=field_key(game["fields"]),
                          order_key=field_key(catalog["fields"]), options=offers, offers={})
+            if category == RESERVE:
+                draft["offers"] = reserve_packages(catalog)
+                await state.update_data(pubg_draft=draft)
+                text = "\n".join(f"{n} UC · {escape(str(o['price_usd']))} USD"
+                                 for n, o in draft["offers"].items())
+                return await show(callback, state, "PUBG Mobile (Reserve)\n" + text,
+                                  [[("Сохранить пакеты", "save_catalog")]])
             await state.update_data(pubg_draft=draft)
             return await show(callback, state, "Выберите пакет на <b>60 UC</b>.", choose(offers, "small"))
         if action in ("small", "big"):
