@@ -1,0 +1,6 @@
+NAME = "fazer_pubg"
+PREFIX = "🎮 PUBG UC"
+VERSION = "1.0.0"
+DESCRIPTION = "Пополнение PUBG Mobile UC через FazerCards. Управление в личке по /pubg."
+AUTHORS = "ddoser11"
+LINKS = "https://github.com/ddoser11/playerok-universal"

@@ -1,0 +1,245 @@
+import asyncio
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock, patch
+
+import requests
+from aiogram.types import Message
+
+from core import deals, modules
+from core.fulfillment import Fulfillment
+from playerokapi.dispatcher.events import NewMessageEvent
+from playerokapi.models import ChatMessage, Chat, Deal
+from playerokapi.models.enums import DealStatus
+
+from . import on_message, reserve, telegram
+from .provider import Provider, Retry, split_uc
+from .service import NAME, PROMPT, pubg
+
+
+class PubgTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bot = self.bot = Mock(stop_event=Event())
+        bot.account.id = "seller"
+        bot.is_blacklisted_event.return_value = False
+        bot.fulfillment = Fulfillment(bot)
+        self.enterContext(patch.multiple(pubg, path=root / "jobs.db", settings=str(root / "config.json"),
+                                         active=True, bot=bot, stop=Event()))
+        self.enterContext(patch.object(next(f for f in deals.SYSTEM_DATA if f.name == "deals"),
+                                       "path", str(root / "deals.json")))
+        module = modules._import_module_object(NAME)
+        module.enabled = True
+        self.enterContext(patch.object(modules, "loaded_modules", [module]))
+        self.enterContext(patch("core.fulfillment.has_piece", return_value=False))
+        self.enterContext(patch.dict("os.environ", {"PUBG_PLAYEROK_FIELD_ID": ""}))
+        self.api = self.enterContext(patch("modules.fazer_pubg.service.Provider")).return_value
+        self.api.validate.return_value = True
+        self.api.buy.side_effect = lambda cfg, uid, size, idem: {"id": idem, "status": "completed"}
+        pubg.initialize()
+        self.now = datetime.now(timezone.utc)
+        self.item = dict(id="item", slug="pubg", name="180 UC")
+        with pubg.edit() as cfg:
+            cfg.update(enabled=True, items=[dict(self.item, uc=180, since=0)], catalog={"category": "game"})
+        self.deal = Deal.model_validate(dict(
+            id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
+            item=dict(self.item, typename="MyItem"), chat={"id": "chat"}, createdAt=self.now,
+            obtainingFields=[{"id": "uid", "label": "Введите ID игрока", "value": ""}]))
+        bot.account.get_item.return_value = self.deal.item
+        bot.sync_client.get_deal.return_value = self.deal
+        bot.sync_client.update_deal.return_value = Obj(status=DealStatus.SENT)
+        bot.send_message.return_value = Obj(created_at=self.now)
+        self.event = Obj(deal=self.deal, chat=self.deal.chat)
+
+    def job(self):
+        with pubg.db() as db:
+            return db.execute("SELECT * FROM jobs WHERE id='deal'").fetchone()
+
+    def tick(self):
+        pubg.tick(pubg.stop)
+
+    def begin(self, value=""):
+        self.deal.obtaining_fields[0].value = value
+        pubg.enqueue(self.bot, self.event)
+        self.tick()
+
+    def reply(self, text, n=1, user="buyer", chat="chat", before=False, **kwargs):
+        msg = ChatMessage(id=str(n), text=text, user={"id": user},
+                          created_at=self.now + timedelta(seconds=-1 if before else n), **kwargs)
+        asyncio.run(on_message(NewMessageEvent(message=msg, chat=Chat(id=chat))))
+        self.tick()
+
+    def test_two_bad_then_ignore_forever(self):
+        self.begin()
+        self.reply("привет")
+        self.reply("привет")
+        self.assertEqual(self.job()["attempts"], 1)
+        pubg.initialize()
+        self.api.validate.return_value = False
+        self.reply("123", 2)
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.job()["attempts"], 2)
+        pubg.initialize()
+        self.api.validate.return_value = True
+        self.reply("5123456789", 3)
+        self.begin("5123456789")
+        self.assertEqual([c.args[1] for c in self.bot.send_message.call_args_list], [PROMPT, PROMPT])
+        self.api.buy.assert_not_called()
+        self.bot.sync_client.update_deal.assert_not_called()
+        self.bot.log_to_tg.assert_called_once()
+
+    def test_second_valid(self):
+        self.begin("ошибка")
+        self.reply(None, 1)
+        self.reply("ID: 5123456789", 2)
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+        self.assertEqual(self.api.buy.call_count, 3)
+        self.assertEqual(self.api.buy.call_args.args[1], "5123456789")
+
+    def test_concurrent_parts(self):
+        barrier = Barrier(3, timeout=3)
+
+        def buy(config, uid, size, idem):
+            barrier.wait()
+            return {"id": idem, "status": "processing" if idem.endswith("-1") else "completed"}
+
+        self.api.buy.side_effect = buy
+        self.begin("5123456789")
+        self.assertEqual([p["state"] for p in pubg.parts("deal")], ["pending", "done", "done"])
+        self.assertEqual(len({c.args[-1] for c in self.api.buy.call_args_list}), 3)
+        self.bot.send_message.assert_not_called()
+        self.bot.sync_client.update_deal.assert_not_called()
+        self.api.status.return_value = {"id": "playerok-pubg-deal-1", "status": "completed"}
+        pubg.initialize()
+        self.tick()
+        self.begin("5123456789")
+        self.assertEqual(self.api.buy.call_count, 3)
+        self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
+
+    def test_ignore_unrelated(self):
+        self.begin()
+        self.reply("123", user="other")
+        self.reply("123", user="seller")
+        self.reply("123", chat="other")
+        self.reply("123", before=True)
+        self.reply("123", deleted_at=self.now)
+        self.assertEqual(self.job()["state"], "waiting")
+        self.api.buy.assert_not_called()
+        self.bot.send_message.assert_called_once()
+
+    def test_retry_not_attempt(self):
+        self.api.validate.side_effect = Retry(100)
+        self.begin()
+        self.reply("5123456789")
+        self.assertEqual(self.job()["attempts"], 0)
+        self.assertEqual(self.job()["state"], "reply")
+        self.assertGreater(self.job()["due"], self.now.timestamp())
+        self.bot.send_message.assert_called_once()
+
+    def test_lost_payment_response(self):
+        self.api.buy.side_effect = requests.Timeout()
+        self.begin("5123456789")
+        pubg.initialize()
+        self.tick()
+        self.begin("5123456789")
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.api.buy.call_count, 3)
+        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_refund(self):
+        self.begin()
+        self.deal.status = DealStatus.ROLLED_BACK
+        self.reply("5123456789")
+        self.assertEqual(self.job()["state"], "manual")
+        self.api.buy.assert_not_called()
+
+    def test_dispatch(self):
+        async def route():
+            await self.bot.fulfillment.route(self.event)
+            await reserve(self.bot, self.event)
+            self.assertTrue(self.event._delivery_reserved)
+            await self.bot.fulfillment.issue(self.event)
+        asyncio.run(route())
+        self.assertTrue(pubg.recovery("deal")[0])
+
+    def test_command(self):
+        message = Message(message_id=5, date=0, chat={"id": 1, "type": "private"},
+                          from_user={"id": 1, "first_name": "Test", "is_bot": False}, text="/pubg")
+        with patch("core.access.is_signed", return_value=True), patch.object(telegram, "show", new_callable=AsyncMock) as show:
+            asyncio.run(telegram.router.propagate_event("message", message, state=AsyncMock(), bot=Mock()))
+            show.assert_awaited_once()
+
+    def test_exact(self):
+        self.assertEqual(split_uc(120), [60, 60])
+        self.assertEqual(split_uc(180), [60, 60, 60])
+        self.assertEqual(split_uc(385), [325, 60])
+        with self.assertRaises(ValueError):
+            split_uc(100)
+
+    def test_provider(self):
+        with patch("modules.fazer_pubg.provider.key", return_value="test"), patch("requests.request") as request:
+            api = Provider()
+            request.return_value.status_code = 422
+            cfg = dict(category="game", validate_key="player", order_key="uid",
+                       offers={"325": {"offer_id": "big"}})
+            self.assertFalse(api.validate(cfg, "123"))
+            request.return_value.status_code = 200
+            request.return_value.json.return_value = {"ok": True, "order": {"id": "order"}}
+            api.buy(cfg, "123", 325, "unique")
+            self.assertEqual(request.call_args.kwargs["headers"]["Idempotency-Key"], "unique")
+            self.assertEqual(request.call_args.kwargs["json"], dict(category_id="game", offer_id="big", fields={"uid": "123"}))
+
+    def test_removed_while_waiting(self):
+        self.begin()
+        with pubg.edit() as cfg:
+            cfg["items"] = []
+        self.reply("5123456789")
+        self.api.buy.assert_not_called()
+        self.assertEqual(self.job()["state"], "manual")
+
+    def test_invalid_field_does_not_consume_chat_attempt(self):
+        self.api.validate.side_effect = [False, False, True]
+        self.begin("1111111111")
+        self.reply("2222222222")
+        self.assertEqual(self.job()["attempts"], 1)
+        self.reply("3333333333", 2)
+        self.tick()
+        self.assertEqual(self.job()["state"], "done")
+        self.assertEqual(self.api.buy.call_args.args[1], "3333333333")
+
+    def test_multiple_jobs_in_chat(self):
+        self.begin()
+        self.deal.id = "second"
+        self.begin()
+        self.reply("5123456789")
+        self.api.buy.assert_not_called()
+        with pubg.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='manual'").fetchone()[0], 2)
+
+    def test_split_failure(self):
+        self.api.buy.side_effect = lambda cfg, uid, size, idem: {
+            "id": idem, "status": "refund" if idem.endswith("-1") else "completed"}
+        self.begin("5123456789")
+        self.tick()
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertIn("120/180", self.job()["reason"])
+        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_price_check(self):
+        with patch("modules.fazer_pubg.provider.key", return_value="test"):
+            api = Provider()
+        cfg = {"category": "g", "order_key": "id", "offers": {"60": {"offer_id": "a", "name": "60 UC"}}}
+        api.request = Mock(side_effect=[
+            dict(category_id="g", name="PUBG", fields=[{"key": "id"}],
+                 offers=[dict(offer_id="a", name="60 UC", price_usd="0.85")]),
+            dict(currency="USD", balance="2.54")])
+        from .provider import Review
+        with self.assertRaises(Review):
+            api.prepare(cfg, [60, 60, 60])

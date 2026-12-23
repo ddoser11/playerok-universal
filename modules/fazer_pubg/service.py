@@ -1,0 +1,323 @@
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from threading import Event, Lock
+
+from core.storage import store
+from core.utils import run_loop
+from playerokapi.models.enums import DealDirection, DealStatus
+from .meta import NAME
+from .provider import Provider, Retry, Review, split_uc
+
+
+log = logging.getLogger("universal.fazer_pubg")
+PROMPT = "Напишите ваш игровой ID PUBG Mobile для отправки UC. Отправьте только цифры одним сообщением."
+DEFAULT = {"enabled": False, "items": [], "catalog": {}, "since": 0}
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    return value.timestamp() if value and value.tzinfo else 0
+
+
+def parse_id(text):
+    # Не склеиваем два разных ID и не принимаем числа из произвольного текста.
+    match = re.fullmatch(r"(?:(?:мой\s+)?(?:player\s*id|игровой\s+id|uid|id|айди)\s*[:№-]?\s*)?([0-9]+)",
+                         (text or "").strip(), re.I)
+    return match[1] if match else None
+
+
+def obtaining_id(fields):
+    field_id = os.getenv("PUBG_PLAYEROK_FIELD_ID", "").strip()
+    if field_id:
+        candidates = [f for f in fields if f and f.id == field_id]
+    else:
+        candidates = [f for f in fields if f and re.search(
+            r"\b(?:uid|id|айди)\b", f.label or "", re.I)
+            and not re.search(r"server|сервер|зон|region", f.label or "", re.I)]
+    return parse_id(candidates[0].value) if len(candidates) == 1 else None
+
+
+class Pubg:
+    def __init__(self):
+        self.path = Path("bot_data/fazer_pubg.sqlite3")
+        self.settings = str(Path(__file__).parent / "module_settings" / "config.json")
+        self.bot = None
+        self.active = False
+        self.stop = Event()
+        self.lock = Lock()
+
+    @contextmanager
+    def db(self):
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch(mode=0o600, exist_ok=True)
+        self.path.chmod(0o600)
+        with self.db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs(
+                    id TEXT PRIMARY KEY, seller TEXT, buyer TEXT, chat TEXT, item TEXT,
+                    amount INTEGER, lot_since REAL, catalog TEXT, state TEXT, uid TEXT, attempts INTEGER DEFAULT 0,
+                    asked REAL DEFAULT 0, due REAL DEFAULT 0, reason TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS replies(message TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS parts(
+                    job TEXT, idx INTEGER, size INTEGER, state TEXT, remote TEXT UNIQUE,
+                    PRIMARY KEY(job, idx)
+                );
+            """)
+        self.config()
+
+    def config(self):
+        return store.get(self.settings, DEFAULT)
+
+    def edit(self):
+        return store.edit(self.settings, DEFAULT)
+
+    def start(self, bot):
+        self.bot = bot
+        self.stop.set()
+        stop = self.stop = Event()
+        run_loop(NAME, lambda: self.tick(stop), 2, stop)
+
+    def binding(self, item):
+        matches = [lot for lot in self.config()["items"] if
+                   (item.id and lot["id"] == item.id) or
+                   (getattr(item, "slug", None) and lot.get("slug") == item.slug)]
+        if len(matches) > 1:
+            raise Review("Несколько привязок PUBG к одному товару.")
+        return matches[0] if matches else None
+
+    def matches(self, item):
+        try:
+            return bool(item and self.binding(item))
+        except Review:
+            return True
+
+    def recovery(self, deal_id):
+        if not self.active:
+            return None
+        with self.db() as db:
+            known = db.execute("SELECT 1 FROM jobs WHERE id=?", (deal_id,)).fetchone()
+        return bool(known), self.config()["enabled"]
+
+    def enqueue(self, bot, event):
+        deal = event.deal
+        cfg = self.config()
+        lot = self.binding(deal.item)
+        if not self.active or not cfg["enabled"] or not lot or not event.chat or not event.chat.id:
+            return
+        if not deal.user or not deal.user.id or not deal.id:
+            return
+        late = timestamp(deal.created_at) < max(cfg["since"], lot["since"])
+        with self.db() as db:
+            result = db.execute("""
+                INSERT OR IGNORE INTO jobs(id,seller,buyer,chat,item,amount,lot_since,catalog,state)
+                VALUES (?,?,?,?,?,?,?,?, 'new')""",
+                (deal.id, bot.account.id, deal.user.id, event.chat.id, deal.item.id,
+                 lot["uc"], lot["since"], json.dumps(cfg["catalog"], sort_keys=True)))
+            if result.rowcount and late:
+                db.execute("UPDATE jobs SET state='manual',reason='Старая сделка' WHERE id=?", (deal.id,))
+        if result.rowcount and late:
+            self.notify(deal.id, "Старая сделка, проверьте вручную.")
+
+    def receive(self, event):
+        msg = event.message
+        if (not self.active or not self.bot or not msg.id or not msg.user or not msg.user.id
+                or msg.event or msg.deleted_at or msg.moderator or not event.chat
+                or msg.user.id == self.bot.account.id or not self.config()["enabled"]):
+            return
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT * FROM jobs WHERE seller=? AND buyer=? AND chat=?
+                               AND state='waiting'""", (self.bot.account.id, msg.user.id, event.chat.id)).fetchall()
+            if len(rows) != 1 or timestamp(msg.created_at) <= rows[0]["asked"]:
+                return
+            row = rows[0]
+            if msg.deal and msg.deal.id and msg.deal.id != row["id"]:
+                return
+            if not db.execute("INSERT OR IGNORE INTO replies VALUES (?)", (msg.id,)).rowcount:
+                return
+            db.execute("UPDATE jobs SET state='reply', uid=?, due=0 WHERE id=?", (parse_id(msg.text), row["id"]))
+
+    def change(self, job, state, **fields):
+        fields.update(state=state, due=fields.get("due", 0))
+        with self.db() as db:
+            db.execute("UPDATE jobs SET " + ",".join(k + "=?" for k in fields) + " WHERE id=?",
+                       (*fields.values(), job["id"]))
+
+    def notify(self, deal_id, reason):
+        try:
+            self.bot.log_to_tg(f"PUBG UC · https://playerok.com/deal/{deal_id}\n{reason}")
+        except Exception:
+            log.warning("Не удалось уведомить о сделке %s", deal_id)
+
+    def manual(self, job, reason):
+        self.change(job, "manual", reason=reason)
+        self.notify(job["id"], reason)
+
+    def fresh(self, job, finishing=False):
+        deal = self.bot.sync_client.get_deal(job["id"])
+        allowed = (DealStatus.PAID, DealStatus.SENT) if finishing else (DealStatus.PAID,)
+        if (not deal or deal.id != job["id"] or deal.status not in allowed
+                or deal.direction != DealDirection.OUT or not deal.user or deal.user.id != job["buyer"]
+                or str(self.bot.account.id) != job["seller"]
+                or not self.bot.fulfillment.can_issue(deal, NAME, job["item"], job["chat"])):
+            raise Review("Статус, покупатель или привязка сделки изменились.")
+        return deal
+
+    def prompt(self, job):
+        attempts = job["attempts"] + int(job["state"] == "reply")
+        if attempts >= 2:
+            self.change(job, "manual", attempts=attempts, uid=None, reason="Два неверных ответа")
+            self.notify(job["id"], "Два неверных ответа. Требуется ручная выдача.")
+            return
+        with self.db() as db:
+            other = db.execute("""SELECT id FROM jobs WHERE chat=? AND seller=? AND id<>?
+                                AND state IN ('waiting','reply','asking')""",
+                               (job["chat"], job["seller"], job["id"])).fetchone()
+        if other:
+            # Ответ без номера заказа в одном чате нельзя безопасно распределить.
+            self.manual(other, "В чате несколько заказов без ID.")
+            self.manual(job, "В чате несколько заказов без ID.")
+            return
+        self.change(job, "asking", attempts=attempts, uid=None)
+        sent = self.bot.send_message(job["chat"], PROMPT, max_attempts=1)
+        if not sent:
+            raise Review("Не подтверждена отправка запроса ID.")
+        self.change(job, "waiting", asked=timestamp(sent.created_at) or time.time())
+
+    def buy_part(self, api, job, config, uid, idx, size, stop):
+        state, remote = "review", None
+        try:
+            if not stop.is_set() and self.active and not self.bot.stop_event.is_set() and self.config()["enabled"]:
+                order = api.buy(config, uid, size, f"playerok-pubg-{job['id']}-{idx}")
+                remote = order.get("id")
+                if isinstance(remote, str) and remote:
+                    state = self.part_status(order)
+        except Exception as exc:
+            log.warning("PUBG %s, часть %s: %s", job["id"], idx, type(exc).__name__)
+        with self.db() as db:
+            db.execute("UPDATE parts SET state=?,remote=? WHERE job=? AND idx=?",
+                       (state, remote, job["id"], idx))
+
+    @staticmethod
+    def part_status(order):
+        if order.get("status") == "completed":
+            return "done"
+        return "pending" if order.get("status") in ("created", "processing", "pending") else "review"
+
+    def submit(self, job, config, api, uid, stop):
+        parts = split_uc(job["amount"])
+        api.prepare(config, parts)
+        self.fresh(job)
+        current = self.config()
+        if stop.is_set() or not self.active or not current["enabled"]:
+            return
+        if not any(lot["since"] == job["lot_since"] and lot["uc"] == job["amount"]
+                   for lot in current["items"]):
+            raise Review("Привязка товара изменилась до оплаты.")
+        if current["catalog"] != config:
+            raise Review("Настройки номиналов изменились.")
+        with self.db() as db:
+            if not db.execute("UPDATE jobs SET state='paying',uid=? WHERE id=? AND state=?",
+                              (uid, job["id"], job["state"])).rowcount:
+                return
+            db.executemany("INSERT INTO parts VALUES (?,?,?,'sending',NULL)",
+                           [(job["id"], i, size) for i, size in enumerate(parts, 1)])
+        # Каждый POST создаёт заказ. Не ждём доставки предыдущего пакета.
+        with ThreadPoolExecutor(max_workers=min(16, len(parts))) as pool:
+            futures = [pool.submit(self.buy_part, api, job, config, uid, i, size, stop)
+                       for i, size in enumerate(parts, 1)]
+            for future in futures:
+                future.result()
+        self.change(job, "poll")
+
+    def parts(self, job_id):
+        with self.db() as db:
+            return db.execute("SELECT * FROM parts WHERE job=? ORDER BY idx", (job_id,)).fetchall()
+
+    def poll(self, job, api):
+        for part in self.parts(job["id"]):
+            if part["state"] != "pending":
+                continue
+            order = api.status(part["remote"])
+            if order.get("id") != part["remote"]:
+                raise Review("Не совпадает номер заказа FazerCards.")
+            with self.db() as db:
+                db.execute("UPDATE parts SET state=? WHERE job=? AND idx=?",
+                           (self.part_status(order), job["id"], part["idx"]))
+        parts = self.parts(job["id"])
+        delivered = sum(p["size"] for p in parts if p["state"] == "done")
+        if any(p["state"] == "pending" for p in parts):
+            self.change(job, "poll", due=time.time() + 10)
+        elif not parts or delivered != job["amount"] or any(p["state"] != "done" for p in parts):
+            self.manual(job, f"Подтверждено {delivered}/{job['amount']} UC. Сверьте заказы в FazerCards.")
+        else:
+            deal = self.fresh(job, finishing=True)
+            if deal.status == DealStatus.PAID:
+                updated = self.bot.sync_client.update_deal(job["id"], DealStatus.SENT)
+                if not updated or updated.status != DealStatus.SENT:
+                    raise Retry()
+            self.change(job, "done")
+            self.bot.send_message(job["chat"], f"✅ Начислено {delivered} UC. Спасибо за покупку!", max_attempts=1)
+
+    def process(self, job, stop):
+        if job["state"] == "asking":
+            raise Review("Отправка запроса ID прервалась.")
+        if job["state"] in ("paying", "poll"):
+            self.poll(job, Provider())
+            return
+        if not self.config()["enabled"]:
+            return
+        deal = self.fresh(job)
+        uid = job["uid"] if job["state"] == "reply" else obtaining_id(deal.obtaining_fields or [])
+        if not uid:
+            return self.prompt(job)
+        config = json.loads(job["catalog"])
+        api = Provider()
+        if not api.validate(config, uid):
+            return self.prompt(job)
+        self.submit(job, config, api, uid, stop)
+
+    def tick(self, stop):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            with self.db() as db:
+                jobs = db.execute("""SELECT * FROM jobs WHERE seller=? AND due<=?
+                    AND state NOT IN ('waiting','done','manual') ORDER BY rowid""",
+                    (self.bot.account.id, time.time())).fetchall()
+            for job in jobs:
+                if stop.is_set() or self.bot.stop_event.is_set() or not self.active:
+                    return
+                try:
+                    self.process(job, stop)
+                except Review as exc:
+                    self.manual(job, str(exc))
+                except Exception as exc:
+                    log.warning("PUBG %s: %s", job["id"], type(exc).__name__)
+                    delay = exc.seconds if isinstance(exc, Retry) else 30
+                    with self.db() as db:
+                        db.execute("UPDATE jobs SET due=? WHERE id=?", (time.time() + delay, job["id"]))
+        finally:
+            self.lock.release()
+
+
+pubg = Pubg()
