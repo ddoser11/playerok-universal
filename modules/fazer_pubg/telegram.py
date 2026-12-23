@@ -81,11 +81,6 @@ def history(manual):
     return "\n".join(lines) or "Заказов пока нет."
 
 
-def choose(offers, step):
-    return [[(f"{o['name']} · ${o['price_usd']}"[:60], f"{step}:{i}")]
-            for i, o in enumerate(offers)]
-
-
 @router.callback_query(F.data.startswith("pubg:"))
 async def navigate(callback, state):
     data = await state.get_data()
@@ -109,44 +104,26 @@ async def navigate(callback, state):
                 if current["enabled"]:
                     current["since"] = time.time()
             return await home(callback, state)
-        if action in ("catalog", "game", "small", "big", "save_catalog") and cfg["enabled"]:
+        if action in ("catalog", "game", "save_catalog") and cfg["enabled"]:
             return await home(callback, state, "Приостановите выдачу перед сменой пакетов.")
         if action == "catalog":
-            games = await asyncio.to_thread(Provider().games)
-            if not games:
-                raise Review("В списке игр с проверкой ID нет PUBG Mobile.")
-            await state.update_data(pubg_draft={"games": games})
             return await show(callback, state, "Выберите категорию PUBG Mobile.", [
-                [(g["name"], f"game:{i}")] for i, g in enumerate(games)])
+                [(category.rsplit("_", 1)[1].title(), f"game:{category}")] for category in UC_CATEGORIES])
         if action == "game":
-            game = draft["games"][int(args[0])]
-            category = game["category_id"]
+            category = args[0]
+            if category not in UC_CATEGORIES:
+                raise Review("Неизвестная категория PUBG Mobile.")
             catalog = await asyncio.to_thread(Provider().catalog, category)
-            offers = [o for o in catalog["offers"] if o.get("offer_id")]
-            draft = dict(category=category, name=game["name"], validate_key=field_key(game["fields"]),
-                         order_key=field_key(catalog["fields"]), options=offers, offers={})
-            if category in UC_CATEGORIES:
-                draft["offers"] = uc_packages(catalog)
-                await state.update_data(pubg_draft=draft)
-                text = "\n".join(f"{n} UC · {escape(str(o['price_usd']))} USD"
-                                 for n, o in draft["offers"].items())
-                return await show(callback, state, escape(catalog["name"]) + "\n" + text,
-                                  [[("Сохранить пакеты", "save_catalog")]])
+            draft = dict(category=category, name=catalog["name"], order_key=field_key(catalog["fields"]),
+                         offers=uc_packages(catalog))
             await state.update_data(pubg_draft=draft)
-            return await show(callback, state, "Выберите пакет на <b>60 UC</b>.", choose(offers, "small"))
-        if action in ("small", "big"):
-            offer = draft["options"].pop(int(args[0]))
-            draft["offers"]["60" if action == "small" else "325"] = offer
-            await state.update_data(pubg_draft=draft)
-            if action == "small":
-                return await show(callback, state, "Выберите пакет на <b>325 UC</b>.", choose(draft["options"], "big"))
-            text = "\n".join(f"{size} UC → {escape(o['name'])}" for size, o in draft["offers"].items())
-            return await show(callback, state, "Проверьте соответствие номиналов\n" + text,
+            text = "\n".join(f"{n} UC · {escape(str(o['price_usd']))} USD"
+                             for n, o in draft["offers"].items())
+            return await show(callback, state, escape(catalog["name"]) + "\n" + text,
                               [[("Сохранить пакеты", "save_catalog")]])
         if action == "save_catalog":
-            draft.pop("options")
-            if len({o["offer_id"] for o in draft["offers"].values()}) != 2:
-                raise Review("Выберите два разных пакета.")
+            if draft.get("category") not in UC_CATEGORIES or not draft.get("offers"):
+                raise Review("Откройте каталог заново.")
             with pubg.edit() as current:
                 current["catalog"] = draft
             return await home(callback, state, "Пакеты сохранены.")

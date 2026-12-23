@@ -27,6 +27,10 @@ def uc_packages(catalog):
     return packages
 
 
+class Rejected(Exception):
+    """Поставщик отклонил данные до создания заказа."""
+
+
 class Retry(Exception):
     def __init__(self, seconds=15):
         self.seconds = seconds
@@ -78,8 +82,13 @@ class Provider:
             "GET" if payload is None else "POST", "https://api.fzr.cards/api/v2/" + path,
             headers=headers, json=payload, params=params, timeout=(5, 20), allow_redirects=False,
         )
-        if response.status_code == 422 and path == "topups/validate-id":
-            return {"valid": False}
+        if path == "topups/order" and response.status_code in (400, 422):
+            error = response.json()
+            details = f"{error.get('code', '')} {error.get('error', '')}".lower().replace("_", " ")
+            if (error.get("ok") is False and not error.get("order") and not error.get("order_id")
+                    and any(word in details for word in ("player id", "playerid", "invalid id", "user id",
+                                                        "uid", "игровой id", "invalid recipient", "player not found"))):
+                raise Rejected
         if response.status_code in (429, 502, 503, 504):
             delay = response.headers.get("Retry-After", "")
             raise Retry(max(5, int(delay)) if delay.isdecimal() else 30)
@@ -90,31 +99,15 @@ class Provider:
             raise Review("FazerCards не подтвердил операцию.")
         return data
 
-    def games(self):
-        return [g for g in self.request("topups/validate-id")["items"]
-                if "pubg" in g["name"].lower() and g["category_id"] != "pubg_new_state"]
-
     def catalog(self, category):
         data = self.request("topups/offers", params={"category_id": category})
         if data["category_id"] != category or "pubg" not in data["name"].lower():
             raise Review("Не совпадает категория PUBG.")
         return data
 
-    def validate(self, config, uid):
-        data = self.request("topups/validate-id", payload={
-            "category_id": config["category"], "fields": {config["validate_key"]: uid},
-        })
-        if data.get("valid") is False:
-            return False
-        if (data.get("valid") is not True or data.get("category_id") != config["category"]
-                or data.get("player_id") not in (None, uid)):
-            raise Review("Не удалось однозначно проверить ID.")
-        return True
-
     def check_setup(self, config):
-        games = [g for g in self.games() if g["category_id"] == config["category"]]
-        if len(games) != 1 or field_key(games[0]["fields"]) != config["validate_key"]:
-            raise Review("Проверка ID недоступна или её поля изменились. Проверьте категорию.")
+        if config["category"] not in UC_CATEGORIES:
+            raise Review("Выберите PUBG Mobile Auto или Reserve.")
         self.prepare(config, [])
 
     def prepare(self, config, parts):

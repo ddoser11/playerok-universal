@@ -17,8 +17,8 @@ from playerokapi.models import ChatMessage, Chat, Deal
 from playerokapi.models.enums import DealStatus
 
 from . import on_message, reserve, telegram
-from .provider import Provider, Retry, split_uc
-from .service import NAME, PROMPT, pubg
+from .provider import Provider, Rejected, Retry, split_uc
+from .service import CORRECTION, NAME, PROMPT, pubg
 
 
 class PubgTests(unittest.TestCase):
@@ -40,7 +40,6 @@ class PubgTests(unittest.TestCase):
         self.enterContext(patch("core.fulfillment.has_piece", return_value=False))
         self.enterContext(patch.dict("os.environ", {"PUBG_PLAYEROK_FIELD_ID": ""}))
         self.api = self.enterContext(patch("modules.fazer_pubg.service.Provider")).return_value
-        self.api.validate.return_value = True
         self.api.buy.side_effect = lambda cfg, uid, size, idem: {"id": idem, "status": "completed"}
         pubg.initialize()
         self.now = datetime.now(timezone.utc)
@@ -81,12 +80,10 @@ class PubgTests(unittest.TestCase):
         self.reply("привет")
         self.assertEqual(self.job()["attempts"], 1)
         pubg.initialize()
-        self.api.validate.return_value = False
-        self.reply("123", 2)
+        self.reply("ошибка", 2)
         self.assertEqual(self.job()["state"], "manual")
         self.assertEqual(self.job()["attempts"], 2)
         pubg.initialize()
-        self.api.validate.return_value = True
         self.reply("5123456789", 3)
         self.begin("5123456789")
         self.assertEqual([c.args[1] for c in self.bot.send_message.call_args_list], [PROMPT, PROMPT])
@@ -99,7 +96,6 @@ class PubgTests(unittest.TestCase):
         self.begin("5123456789")
         self.assertEqual(self.job()["state"], "waiting")
         self.bot.send_message.assert_called_once_with("chat", PROMPT, max_attempts=1)
-        self.api.validate.assert_not_called()
         self.api.buy.assert_not_called()
 
     def test_exact_field_over_similar_label(self):
@@ -107,7 +103,7 @@ class PubgTests(unittest.TestCase):
         self.deal.obtaining_fields.append(field.model_copy(update={"id": "other", "value": "9999999999"}))
         field.label = "Player number"
         self.begin("5123456789")
-        self.api.validate.assert_called_once_with({"category": "game"}, "5123456789")
+        self.assertEqual(self.api.buy.call_args.args[1], "5123456789")
         self.bot.send_message.assert_not_called()
 
     def test_second_valid(self):
@@ -151,7 +147,7 @@ class PubgTests(unittest.TestCase):
         self.bot.send_message.assert_called_once()
 
     def test_retry_not_attempt(self):
-        self.api.validate.side_effect = Retry(100)
+        self.api.prepare.side_effect = Retry(100)
         self.begin()
         self.reply("5123456789")
         self.assertEqual(self.job()["attempts"], 0)
@@ -202,10 +198,12 @@ class PubgTests(unittest.TestCase):
     def test_provider(self):
         with patch("modules.fazer_pubg.provider.key", return_value="test"), patch("requests.request") as request:
             api = Provider()
-            request.return_value.status_code = 422
-            cfg = dict(category="game", validate_key="player", order_key="uid",
+            request.return_value.status_code = 400
+            cfg = dict(category="game", order_key="uid",
                        offers={"325": {"offer_id": "big"}})
-            self.assertFalse(api.validate(cfg, "123"))
+            request.return_value.json.return_value = {"ok": False, "error": "Invalid player_id"}
+            with self.assertRaises(Rejected):
+                api.buy(cfg, "123", 325, "wrong")
             request.return_value.status_code = 200
             request.return_value.json.return_value = {"ok": True, "order": {"id": "order"}}
             api.buy(cfg, "123", 325, "unique")
@@ -220,15 +218,47 @@ class PubgTests(unittest.TestCase):
         self.api.buy.assert_not_called()
         self.assertEqual(self.job()["state"], "manual")
 
-    def test_invalid_field_does_not_consume_chat_attempt(self):
-        self.api.validate.side_effect = [False, False, True]
+    def test_correct_after_rejection(self):
+        def buy(cfg, uid, size, idem):
+            if uid == "1111111111":
+                raise Rejected()
+            return {"id": idem, "status": "completed"}
+
+        self.api.buy.side_effect = buy
         self.begin("1111111111")
-        self.reply("2222222222")
+        self.tick()
+        self.bot.send_message.assert_called_once_with("chat", CORRECTION, max_attempts=1)
         self.assertEqual(self.job()["attempts"], 1)
-        self.reply("3333333333", 2)
+        pubg.initialize()
+        self.reply("2222222222")
         self.tick()
         self.assertEqual(self.job()["state"], "done")
-        self.assertEqual(self.api.buy.call_args.args[1], "3333333333")
+        self.assertEqual(len({c.args[-1] for c in self.api.buy.call_args_list}), 6)
+        self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
+
+    def test_repeated_rejection_after_poll(self):
+        self.api.buy.side_effect = lambda cfg, uid, size, idem: {"id": idem, "status": "processing"}
+        self.api.status.side_effect = lambda remote: {"id": remote, "status": "refunded"}
+        self.begin("1111111111")
+        self.tick()
+        self.reply("2222222222")
+        pubg.initialize()
+        self.tick()
+        self.reply("3333333333", 2)
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual(self.api.buy.call_count, 6)
+        self.bot.send_message.assert_called_once_with("chat", CORRECTION, max_attempts=1)
+        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_missing_then_rejected_then_bad_text(self):
+        self.api.buy.side_effect = Rejected()
+        self.begin()
+        self.reply("1111111111")
+        self.tick()
+        self.reply("опечатка", 2)
+        self.assertEqual(self.job()["state"], "manual")
+        self.assertEqual([c.args[1] for c in self.bot.send_message.call_args_list], [PROMPT, CORRECTION])
+        self.assertEqual(self.api.buy.call_count, 3)
 
     def test_multiple_jobs_in_chat(self):
         self.begin()
@@ -270,13 +300,17 @@ class PubgTests(unittest.TestCase):
         with self.assertRaises(Review):
             uc_packages(catalog)
 
-    def test_no_cross_category_validation(self):
-        from .provider import RESERVE, Review
+    def test_setup_without_validation(self):
+        from .provider import AUTO, RESERVE
         with patch("modules.fazer_pubg.provider.key", return_value="test"):
             api = Provider()
-        api.games = Mock(return_value=[dict(category_id="pubg_mobile_auto")])
-        with self.assertRaises(Review):
-            api.check_setup({"category": RESERVE, "validate_key": "player_id"})
+        offers = {n: dict(name=n+" UC", offer_id=n+"_uc", price_usd="1") for n in ("60", "325")}
+        for category in (AUTO, RESERVE):
+            api.request = Mock(side_effect=[
+                dict(category_id=category, name="PUBG Mobile", fields=[{"key": "player_id"}],
+                     offers=list(offers.values())), dict(currency="USD", balance="10")])
+            api.check_setup(dict(category=category, offers=offers, order_key="player_id"))
+            self.assertEqual([c.args[0] for c in api.request.call_args_list], ["topups/offers", "balance"])
 
     def test_auto_excludes_wow_coins(self):
         from .provider import AUTO, Review, uc_packages

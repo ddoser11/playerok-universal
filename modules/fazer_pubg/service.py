@@ -14,12 +14,13 @@ from core.storage import store
 from core.utils import run_loop
 from playerokapi.models.enums import DealDirection, DealStatus
 from .meta import NAME
-from .provider import Provider, Retry, Review, split_uc
+from .provider import Provider, Rejected, Retry, Review, split_uc
 
 
 log = logging.getLogger("universal.fazer_pubg")
 PLAYEROK_FIELD_ID = "1ee447d5-4362-6760-9bfb-8e2ccfee79e0"
 PROMPT = "Напишите ваш игровой ID PUBG Mobile для отправки UC. Отправьте только цифры одним сообщением."
+CORRECTION = "Не удалось отправить UC. Проверьте ваш игровой ID PUBG Mobile и отправьте его ещё раз одним сообщением, только цифрами."
 DEFAULT = {"enabled": False, "items": [], "catalog": {}, "since": 0}
 
 
@@ -178,11 +179,11 @@ class Pubg:
             raise Review("Статус, покупатель или привязка сделки изменились.")
         return deal
 
-    def prompt(self, job):
-        attempts = job["attempts"] + int(job["state"] == "reply")
+    def prompt(self, job, rejected=False):
+        attempts = job["attempts"] + int(rejected or job["state"] == "reply")
         if attempts >= 2:
-            self.change(job, "manual", attempts=attempts, uid=None, reason="Два неверных ответа")
-            self.notify(job["id"], "Два неверных ответа. Требуется ручная выдача.")
+            self.change(job, "manual", attempts=attempts, uid=None, reason="Две неудачные попытки")
+            self.notify(job["id"], "Две неудачные попытки. Требуется ручная выдача.")
             return
         with self.db() as db:
             other = db.execute("""SELECT id FROM jobs WHERE chat=? AND seller=? AND id<>?
@@ -194,7 +195,7 @@ class Pubg:
             self.manual(job, "В чате несколько заказов без ID.")
             return
         self.change(job, "asking", attempts=attempts, uid=None)
-        sent = self.bot.send_message(job["chat"], PROMPT, max_attempts=1)
+        sent = self.bot.send_message(job["chat"], CORRECTION if rejected else PROMPT, max_attempts=1)
         if not sent:
             raise Review("Не подтверждена отправка запроса ID.")
         self.change(job, "waiting", asked=timestamp(sent.created_at) or time.time())
@@ -207,6 +208,8 @@ class Pubg:
                 remote = order.get("id")
                 if isinstance(remote, str) and remote:
                     state = self.part_status(order)
+        except Rejected:
+            state = "rejected"
         except Exception as exc:
             log.warning("PUBG %s, часть %s: %s", job["id"], idx, type(exc).__name__)
         with self.db() as db:
@@ -217,6 +220,8 @@ class Pubg:
     def part_status(order):
         if order.get("status") == "completed":
             return "done"
+        if order.get("status") in ("rejected", "failed", "refund", "refunded"):
+            return "rejected"
         return "pending" if order.get("status") in ("created", "processing", "pending") else "review"
 
     def submit(self, job, config, api, uid, stop):
@@ -235,19 +240,25 @@ class Pubg:
             if not db.execute("UPDATE jobs SET state='paying',uid=? WHERE id=? AND state=?",
                               (uid, job["id"], job["state"])).rowcount:
                 return
+            # Сохраняем историю отклонённых пакетов. Новому ID нужны новые ключи оплаты.
+            offset = db.execute("SELECT COALESCE(MAX(idx),0) FROM parts WHERE job=?", (job["id"],)).fetchone()[0]
+            if offset:
+                if db.execute("SELECT 1 FROM parts WHERE job=? AND state!='rejected'", (job["id"],)).fetchone():
+                    raise Review("Предыдущая оплата не отклонена полностью.")
+                db.execute("UPDATE parts SET state='previous' WHERE job=?", (job["id"],))
             db.executemany("INSERT INTO parts VALUES (?,?,?,'sending',NULL)",
-                           [(job["id"], i, size) for i, size in enumerate(parts, 1)])
+                           [(job["id"], i, size) for i, size in enumerate(parts, offset + 1)])
         # Каждый POST создаёт заказ. Не ждём доставки предыдущего пакета.
         with ThreadPoolExecutor(max_workers=min(16, len(parts))) as pool:
             futures = [pool.submit(self.buy_part, api, job, config, uid, i, size, stop)
-                       for i, size in enumerate(parts, 1)]
+                       for i, size in enumerate(parts, offset + 1)]
             for future in futures:
                 future.result()
         self.change(job, "poll")
 
     def parts(self, job_id):
         with self.db() as db:
-            return db.execute("SELECT * FROM parts WHERE job=? ORDER BY idx", (job_id,)).fetchall()
+            return db.execute("SELECT * FROM parts WHERE job=? AND state!='previous' ORDER BY idx", (job_id,)).fetchall()
 
     def poll(self, job, api):
         for part in self.parts(job["id"]):
@@ -263,6 +274,10 @@ class Pubg:
         delivered = sum(p["size"] for p in parts if p["state"] == "done")
         if any(p["state"] == "pending" for p in parts):
             self.change(job, "poll", due=time.time() + 10)
+        elif (parts and sum(p["size"] for p in parts) == job["amount"]
+              and all(p["state"] == "rejected" for p in parts)):
+            self.fresh(job)
+            self.prompt(job, rejected=True)
         elif not parts or delivered != job["amount"] or any(p["state"] != "done" for p in parts):
             self.manual(job, f"Подтверждено {delivered}/{job['amount']} UC. Сверьте заказы в FazerCards.")
         else:
@@ -288,8 +303,6 @@ class Pubg:
             return self.prompt(job)
         config = json.loads(job["catalog"])
         api = Provider()
-        if not api.validate(config, uid):
-            return self.prompt(job)
         self.submit(job, config, api, uid, stop)
 
     def tick(self, stop):
