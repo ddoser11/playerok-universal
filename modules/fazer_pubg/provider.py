@@ -9,18 +9,20 @@ from urllib.parse import quote
 import requests
 
 
+AUTO = "pubg_mobile_auto"
 RESERVE = "pubg_mobile_reserve"
+UC_CATEGORIES = (AUTO, RESERVE)
 
 
-def reserve_packages(catalog):
-    if catalog["category_id"] != RESERVE or field_key(catalog["fields"]) != "player_id":
-        raise Review("Проверьте категорию и поле Player ID в Reserve.")
+def uc_packages(catalog):
+    if catalog["category_id"] not in UC_CATEGORIES or field_key(catalog["fields"]) != "player_id":
+        raise Review("Проверьте категорию и поле Player ID в PUBG Mobile.")
     packages = {}
     for value in ("60", "325"):
         matches = [o for o in catalog["offers"] if o["offer_id"] == value + "_uc"
                    and o["name"].strip().upper() == value + " UC"]
         if len(matches) != 1:
-            raise Review(f"Не найден однозначный пакет {value} UC в Reserve.")
+            raise Review(f"Не найден однозначный пакет {value} UC в каталоге.")
         packages[value] = matches[0]
     return packages
 
@@ -120,11 +122,11 @@ class Provider:
         if field_key(data["fields"]) != config["order_key"]:
             raise Review("Изменились поля пополнения.")
         offers = {o["offer_id"]: o for o in data["offers"] if o["offer_id"]}
-        if config["category"] == RESERVE:
-            expected = reserve_packages(data)
+        if config["category"] in UC_CATEGORIES:
+            expected = uc_packages(data)
             if any(config["offers"][size]["offer_id"] != offer["offer_id"]
                    for size, offer in expected.items()):
-                raise Review("Выберите пакеты Reserve заново.")
+                raise Review("Выберите пакеты UC заново.")
         total = Decimal(0)
         for size in parts:
             saved = config["offers"][str(size)]

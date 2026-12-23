@@ -261,14 +261,14 @@ class PubgTests(unittest.TestCase):
             api.prepare(cfg, [60, 60, 60])
 
     def test_reserve_mapping(self):
-        from .provider import RESERVE, Review, reserve_packages
+        from .provider import RESERVE, Review, uc_packages
         catalog = dict(category_id=RESERVE, fields=[dict(key="player_id", type="text")],
                        offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in (660, 325, 60)])
-        packages = reserve_packages(catalog)
+        packages = uc_packages(catalog)
         self.assertEqual([o["offer_id"] for o in packages.values()], ["60_uc", "325_uc"])
         catalog["offers"].pop()
         with self.assertRaises(Review):
-            reserve_packages(catalog)
+            uc_packages(catalog)
 
     def test_no_cross_category_validation(self):
         from .provider import RESERVE, Review
@@ -277,3 +277,13 @@ class PubgTests(unittest.TestCase):
         api.games = Mock(return_value=[dict(category_id="pubg_mobile_auto")])
         with self.assertRaises(Review):
             api.check_setup({"category": RESERVE, "validate_key": "player_id"})
+
+    def test_auto_excludes_wow_coins(self):
+        from .provider import AUTO, Review, uc_packages
+        catalog = dict(category_id=AUTO, fields=[dict(key="player_id", type="text")],
+                       offers=[dict(offer_id=f"{n}_{unit.lower().replace(' ', '_')}", name=f"{n} {unit}")
+                               for unit in ("WOW Coins", "UC") for n in (60, 325)])
+        self.assertEqual([o["offer_id"] for o in uc_packages(catalog).values()], ["60_uc", "325_uc"])
+        catalog["offers"][-1]["name"] = "325 WOW Coins"
+        with self.assertRaises(Review):
+            uc_packages(catalog)

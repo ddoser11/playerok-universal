@@ -10,7 +10,7 @@ from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, Inlin
 
 from core import access
 from tgbot.helpful import resolve_item_lines, throw_float_message
-from .provider import RESERVE, Provider, Review, field_key, reserve_packages, split_uc
+from .provider import UC_CATEGORIES, Provider, Review, field_key, uc_packages, split_uc
 from .service import pubg
 
 
@@ -125,12 +125,12 @@ async def navigate(callback, state):
             offers = [o for o in catalog["offers"] if o.get("offer_id")]
             draft = dict(category=category, name=game["name"], validate_key=field_key(game["fields"]),
                          order_key=field_key(catalog["fields"]), options=offers, offers={})
-            if category == RESERVE:
-                draft["offers"] = reserve_packages(catalog)
+            if category in UC_CATEGORIES:
+                draft["offers"] = uc_packages(catalog)
                 await state.update_data(pubg_draft=draft)
                 text = "\n".join(f"{n} UC · {escape(str(o['price_usd']))} USD"
                                  for n, o in draft["offers"].items())
-                return await show(callback, state, "PUBG Mobile (Reserve)\n" + text,
+                return await show(callback, state, escape(catalog["name"]) + "\n" + text,
                                   [[("Сохранить пакеты", "save_catalog")]])
             await state.update_data(pubg_draft=draft)
             return await show(callback, state, "Выберите пакет на <b>60 UC</b>.", choose(offers, "small"))

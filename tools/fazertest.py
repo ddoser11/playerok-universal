@@ -14,7 +14,7 @@ from aiogram.filters import Command
 from core import access
 
 NAME = "fazertest"
-VERSION = "1.1"
+VERSION = "1.2"
 PREFIX = "🔎 FazerCards"
 DESCRIPTION = "Категории PUBG, цены, номиналы и поля получения. Команда /fazertest в личке."
 AUTHORS = "ddoser11"
@@ -157,12 +157,25 @@ def report(key, short=False):
     return "\n".join(lines).replace(key, "[скрыто]")
 
 
-def diagnose(short=False):
+def validation_report(key):
+    try:
+        games = read(key, "topups/validate-id")["items"]
+    except CatalogError as error:
+        return str(error)
+    lines = [f"Проверка ID · категорий: {len(games)}"]
+    for game in games:
+        lines.append(f"{game['name']} · {game['category_id']}")
+        if re.search(r"pubg|пубг|playerunknown|battleground", lines[-1], re.I):
+            lines.extend(fields(game["fields"]))
+    return "\n".join(lines).replace(key, "[скрыто]")
+
+
+def diagnose(short=False, ids=False):
     try:
         key = saved_key()
         if not key:
             return "Ключ FazerCards не найден. Проверьте настройку ключа в Stars или FAZER_API_KEY."
-        return report(key, short)
+        return validation_report(key) if ids else report(key, short)
     except sqlite3.Error:
         return "Не удалось прочитать настройки Stars."
     except Exception:
@@ -178,8 +191,8 @@ async def show(message, command):
         return await message.answer("Проверка уже идёт.")
     busy = True
     try:
-        short = (command.args or "").strip().lower() == "pubg"
-        text = await asyncio.to_thread(diagnose, short)
+        mode = (command.args or "").strip().lower()
+        text = await asyncio.to_thread(diagnose, mode == "pubg", mode == "ids")
         while text:
             end = 1900
             if len(text) > end:
