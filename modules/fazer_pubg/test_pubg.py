@@ -17,7 +17,7 @@ from playerokapi.models import ChatMessage, Chat, Deal
 from playerokapi.models.enums import DealStatus
 
 from . import on_message, reserve, telegram
-from .provider import Provider, Rejected, Retry, split_uc
+from .provider import AUTO, Provider, Rejected, Retry, split_uc
 from .service import CORRECTION, NAME, PROMPT, pubg
 
 
@@ -46,7 +46,7 @@ class PubgTests(unittest.TestCase):
         self.item = dict(id="item", slug="pubg", name="180 UC")
         with pubg.edit() as cfg:
             cfg.update(enabled=True, items=[dict(self.item, uc=180, since=0)],
-                       catalog={"category": "game", "offers": {str(n): {"name": f"{n} UC", "offer_id": f"{n}_uc"}
+                       catalog={"category": AUTO, "offers": {str(n): {"name": f"{n} UC", "offer_id": f"{n}_uc"}
                                                                for n in (60, 325)}})
         self.deal = Deal.model_validate(dict(
             id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
@@ -201,7 +201,7 @@ class PubgTests(unittest.TestCase):
         with patch("modules.fazer_pubg.provider.key", return_value="test"), patch("requests.request") as request:
             api = Provider()
             request.return_value.status_code = 400
-            cfg = dict(category="game", order_key="uid",
+            cfg = dict(category=AUTO, order_key="uid",
                        offers={"325": {"offer_id": "big"}})
             request.return_value.json.return_value = {"ok": False, "error": "Invalid player_id"}
             with self.assertRaises(Rejected):
@@ -210,7 +210,7 @@ class PubgTests(unittest.TestCase):
             request.return_value.json.return_value = {"ok": True, "order": {"id": "order"}}
             api.buy(cfg, "123", 325, "unique")
             self.assertEqual(request.call_args.kwargs["headers"]["Idempotency-Key"], "unique")
-            self.assertEqual(request.call_args.kwargs["json"], dict(category_id="game", offer_id="big", fields={"uid": "123"}))
+            self.assertEqual(request.call_args.kwargs["json"], dict(category_id="pubg_mobile_auto", offer_id="big", fields={"uid": "123"}))
 
     def test_removed_while_waiting(self):
         self.begin()
@@ -283,36 +283,46 @@ class PubgTests(unittest.TestCase):
     def test_price_check(self):
         with patch("modules.fazer_pubg.provider.key", return_value="test"):
             api = Provider()
-        cfg = {"category": "g", "order_key": "id", "offers": {"60": {"offer_id": "a", "name": "60 UC"}}}
+        cfg = {"category": AUTO, "order_key": "player_id", "offers": {"60": {"offer_id": "60_uc", "name": "60 UC"}}}
         api.request = Mock(side_effect=[
-            dict(category_id="g", name="PUBG", fields=[{"key": "id"}],
-                 offers=[dict(offer_id="a", name="60 UC", price_usd="0.85")]),
+            dict(category_id=AUTO, name="PUBG", fields=[{"key": "player_id"}],
+                 offers=[dict(offer_id="60_uc", name="60 UC", price_usd="0.85"), dict(offer_id="325_uc", name="325 UC", price_usd="4")]),
             dict(currency="USD", balance="2.54")])
         from .provider import Review
         with self.assertRaises(Review):
             api.prepare(cfg, [60, 60, 60])
 
-    def test_reserve_mapping(self):
-        from .provider import RESERVE, Review, uc_packages
-        catalog = dict(category_id=RESERVE, fields=[dict(key="player_id", type="text")],
-                       offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in (660, 325, 60)])
-        packages = uc_packages(catalog)
-        self.assertEqual([o["offer_id"] for o in packages.values()], ["60_uc", "325_uc", "660_uc"])
-        catalog["offers"].pop()
+    def test_reserve_blocked(self):
+        from .provider import Review
+        with patch("modules.fazer_pubg.provider.key", return_value="test"):
+            api = Provider()
+        api.request = Mock()
+        cfg = {"category": "pubg_mobile_reserve"}
         with self.assertRaises(Review):
-            uc_packages(catalog)
+            api.check_setup(cfg)
+        with self.assertRaises(Review):
+            api.buy(cfg, "123", 60, "test")
+        api.request.assert_not_called()
+
+    def test_old_reserve_job(self):
+        with pubg.edit() as cfg:
+            cfg["catalog"]["category"] = "pubg_mobile_reserve"
+        pubg.enqueue(self.bot, self.event)
+        pubg.initialize()
+        self.assertFalse(pubg.config()["enabled"])
+        self.tick()
+        self.assertEqual(self.job()["state"], "manual")
+        self.api.buy.assert_not_called()
 
     def test_setup_without_validation(self):
-        from .provider import AUTO, RESERVE
         with patch("modules.fazer_pubg.provider.key", return_value="test"):
             api = Provider()
         offers = {n: dict(name=n+" UC", offer_id=n+"_uc", price_usd="1") for n in ("60", "325")}
-        for category in (AUTO, RESERVE):
-            api.request = Mock(side_effect=[
-                dict(category_id=category, name="PUBG Mobile", fields=[{"key": "player_id"}],
-                     offers=list(offers.values())), dict(currency="USD", balance="10")])
-            api.check_setup(dict(category=category, offers=offers, order_key="player_id"))
-            self.assertEqual([c.args[0] for c in api.request.call_args_list], ["topups/offers", "balance"])
+        api.request = Mock(side_effect=[
+            dict(category_id=AUTO, name="PUBG Mobile", fields=[{"key": "player_id"}],
+                 offers=list(offers.values())), dict(currency="USD", balance="10")])
+        api.check_setup(dict(category=AUTO, offers=offers, order_key="player_id"))
+        self.assertEqual([c.args[0] for c in api.request.call_args_list], ["topups/offers", "balance"])
 
     def test_auto_excludes_wow_coins(self):
         from .provider import AUTO, Review, uc_packages
@@ -325,14 +335,13 @@ class PubgTests(unittest.TestCase):
             uc_packages(catalog)
 
     def test_large_uc_packages(self):
-        from .provider import AUTO, RESERVE, uc_packages
+        from .provider import uc_packages
         sizes = (60, 325, 660, 1800, 3850, 8100)
-        for category in (AUTO, RESERVE):
-            catalog = dict(category_id=category, fields=[dict(key="player_id")],
-                           offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in sizes])
-            packages = uc_packages(catalog)
-            for n in sizes:
-                self.assertEqual(split_uc(n, packages), [n])
+        catalog = dict(category_id=AUTO, fields=[dict(key="player_id")],
+                       offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in sizes])
+        packages = uc_packages(catalog)
+        for n in sizes:
+            self.assertEqual(split_uc(n, packages), [n])
         self.assertEqual(split_uc(16200), [8100, 8100])
         self.assertEqual(split_uc(8760), [8100, 660])
         self.assertEqual(split_uc(975), [325, 325, 325])

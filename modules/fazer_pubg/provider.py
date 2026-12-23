@@ -10,13 +10,11 @@ import requests
 
 
 AUTO = "pubg_mobile_auto"
-RESERVE = "pubg_mobile_reserve"
-UC_CATEGORIES = (AUTO, RESERVE)
 UC_SIZES = (60, 325, 660, 1800, 3850, 8100)
 
 
 def uc_packages(catalog):
-    if catalog["category_id"] not in UC_CATEGORIES or field_key(catalog["fields"]) != "player_id":
+    if catalog["category_id"] != AUTO or field_key(catalog["fields"]) != "player_id":
         raise Review("Проверьте категорию и поле Player ID в PUBG Mobile.")
     packages = {}
     for size in UC_SIZES:
@@ -120,30 +118,29 @@ class Provider:
             raise Review("FazerCards не подтвердил операцию.")
         return data
 
-    def catalog(self, category):
-        data = self.request("topups/offers", params={"category_id": category})
-        if data["category_id"] != category or "pubg" not in data["name"].lower():
+    def catalog(self):
+        data = self.request("topups/offers", params={"category_id": AUTO})
+        if data["category_id"] != AUTO or "pubg" not in data["name"].lower():
             raise Review("Не совпадает категория PUBG.")
         return data
 
     def check_setup(self, config):
-        if config["category"] not in UC_CATEGORIES:
-            raise Review("Выберите PUBG Mobile Auto или Reserve.")
         self.prepare(config, [])
 
     def prepare(self, config, parts):
-        data = self.catalog(config["category"])
+        if config.get("category") != AUTO:
+            raise Review("Сохраните пакеты PUBG Mobile (Auto) в /pubg.")
+        data = self.catalog()
         if field_key(data["fields"]) != config["order_key"]:
             raise Review("Изменились поля пополнения.")
         offers = {o["offer_id"]: o for o in data["offers"] if o["offer_id"]}
-        if config["category"] in UC_CATEGORIES:
-            expected = uc_packages(data)
-            # Появление новых пакетов у поставщика не меняет ранее сохранённый план.
-            required = {str(n) for n in parts} if parts else set(config["offers"])
-            if any(size not in expected or size not in config["offers"]
-                   or config["offers"][size]["offer_id"] != expected[size]["offer_id"]
-                   for size in required):
-                raise Review("Выберите пакеты UC заново.")
+        expected = uc_packages(data)
+        # Появление новых пакетов у поставщика не меняет ранее сохранённый план.
+        required = {str(n) for n in parts} if parts else set(config["offers"])
+        if any(size not in expected or size not in config["offers"]
+               or config["offers"][size]["offer_id"] != expected[size]["offer_id"]
+               for size in required):
+            raise Review("Выберите пакеты UC заново.")
         total = Decimal(0)
         for size in parts:
             saved = config["offers"][str(size)]
@@ -159,8 +156,10 @@ class Provider:
             raise Review("Недостаточно средств на весь заказ.")
 
     def buy(self, config, uid, size, idem):
+        if config.get("category") != AUTO:
+            raise Review("Оплата разрешена только через PUBG Mobile (Auto).")
         return self.request("topups/order", idem=idem, payload={
-            "category_id": config["category"], "offer_id": config["offers"][str(size)]["offer_id"],
+            "category_id": AUTO, "offer_id": config["offers"][str(size)]["offer_id"],
             "fields": {config["order_key"]: uid},
         })["order"]
 

@@ -14,7 +14,7 @@ from core.storage import store
 from core.utils import run_loop
 from playerokapi.models.enums import DealDirection, DealStatus
 from .meta import NAME
-from .provider import Provider, Rejected, Retry, Review, split_uc
+from .provider import AUTO, Provider, Rejected, Retry, Review, split_uc
 
 
 log = logging.getLogger("universal.fazer_pubg")
@@ -79,7 +79,9 @@ class Pubg:
                     PRIMARY KEY(job, idx)
                 );
             """)
-        self.config()
+        with self.edit() as cfg:
+            if cfg["catalog"].get("category") != AUTO:
+                cfg["enabled"] = False
 
     def config(self):
         return store.get(self.settings, DEFAULT)
@@ -298,13 +300,15 @@ class Pubg:
         if job["state"] in ("paying", "poll"):
             self.poll(job, Provider())
             return
+        config = json.loads(job["catalog"])
+        if config.get("category") != AUTO:
+            raise Review("Старый заказ вне Auto. Проверьте вручную.")
         if not self.config()["enabled"]:
             return
         deal = self.fresh(job)
         uid = job["uid"] if job["state"] == "reply" else obtaining_id(deal.obtaining_fields or [])
         if not uid:
             return self.prompt(job)
-        config = json.loads(job["catalog"])
         api = Provider()
         self.submit(job, config, api, uid, stop)
 

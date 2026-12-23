@@ -11,7 +11,7 @@ from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, Inlin
 
 from core import access
 from tgbot.helpful import resolve_item_lines, throw_float_message
-from .provider import UC_CATEGORIES, Provider, Review, field_key, uc_packages, split_uc
+from .provider import AUTO, Provider, Review, field_key, uc_packages, split_uc
 from .service import pubg
 
 
@@ -55,6 +55,8 @@ async def home(message, state, note=""):
     status = "включена" if cfg["enabled"] else "выключена"
     text = (f"<b>🎮 PUBG Mobile UC · FazerCards</b>\n\nАвтовыдача {status}\n"
             f"Товаров · {len(cfg['items'])}\nКаталог · {escape(catalog.get('name', 'не настроен'))}")
+    if catalog and catalog.get("category") != AUTO:
+        text += "\n⚠️ Сохраните пакеты Auto перед включением выдачи."
     for value, offer in catalog.get("offers", {}).items():
         text += f"\n{value} UC → {escape(offer['name'])}"
     if note:
@@ -105,17 +107,11 @@ async def navigate(callback, state):
                 if current["enabled"]:
                     current["since"] = time.time()
             return await home(callback, state)
-        if action in ("catalog", "game", "save_catalog") and cfg["enabled"]:
+        if action in ("catalog", "save_catalog") and cfg["enabled"]:
             return await home(callback, state, "Приостановите выдачу перед сменой пакетов.")
         if action == "catalog":
-            return await show(callback, state, "Выберите категорию PUBG Mobile.", [
-                [(category.rsplit("_", 1)[1].title(), f"game:{category}")] for category in UC_CATEGORIES])
-        if action == "game":
-            category = args[0]
-            if category not in UC_CATEGORIES:
-                raise Review("Неизвестная категория PUBG Mobile.")
-            catalog = await asyncio.to_thread(Provider().catalog, category)
-            draft = dict(category=category, name=catalog["name"], order_key=field_key(catalog["fields"]),
+            catalog = await asyncio.to_thread(Provider().catalog)
+            draft = dict(category=AUTO, name=catalog["name"], order_key=field_key(catalog["fields"]),
                          offers=uc_packages(catalog))
             await state.update_data(pubg_draft=draft)
             text = "\n".join(f"{n} UC · {escape(str(o['price_usd']))} USD"
@@ -123,7 +119,7 @@ async def navigate(callback, state):
             return await show(callback, state, escape(catalog["name"]) + "\n" + text,
                               [[("Сохранить пакеты", "save_catalog")]])
         if action == "save_catalog":
-            if draft.get("category") not in UC_CATEGORIES or not draft.get("offers"):
+            if draft.get("category") != AUTO or not draft.get("offers"):
                 raise Review("Откройте каталог заново.")
             with pubg.edit() as current:
                 current["catalog"] = draft
