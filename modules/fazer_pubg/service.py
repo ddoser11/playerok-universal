@@ -225,7 +225,10 @@ class Pubg:
         return "pending" if order.get("status") in ("created", "processing", "pending") else "review"
 
     def submit(self, job, config, api, uid, stop):
-        parts = split_uc(job["amount"])
+        try:
+            parts = split_uc(job["amount"], config["offers"])
+        except ValueError as exc:
+            raise Review(str(exc)) from exc
         api.prepare(config, parts)
         self.fresh(job)
         current = self.config()

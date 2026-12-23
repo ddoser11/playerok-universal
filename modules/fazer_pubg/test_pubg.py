@@ -45,7 +45,9 @@ class PubgTests(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
         self.item = dict(id="item", slug="pubg", name="180 UC")
         with pubg.edit() as cfg:
-            cfg.update(enabled=True, items=[dict(self.item, uc=180, since=0)], catalog={"category": "game"})
+            cfg.update(enabled=True, items=[dict(self.item, uc=180, since=0)],
+                       catalog={"category": "game", "offers": {str(n): {"name": f"{n} UC", "offer_id": f"{n}_uc"}
+                                                               for n in (60, 325)}})
         self.deal = Deal.model_validate(dict(
             id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
             item=dict(self.item, typename="MyItem"), chat={"id": "chat"}, createdAt=self.now,
@@ -295,7 +297,7 @@ class PubgTests(unittest.TestCase):
         catalog = dict(category_id=RESERVE, fields=[dict(key="player_id", type="text")],
                        offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in (660, 325, 60)])
         packages = uc_packages(catalog)
-        self.assertEqual([o["offer_id"] for o in packages.values()], ["60_uc", "325_uc"])
+        self.assertEqual([o["offer_id"] for o in packages.values()], ["60_uc", "325_uc", "660_uc"])
         catalog["offers"].pop()
         with self.assertRaises(Review):
             uc_packages(catalog)
@@ -321,3 +323,27 @@ class PubgTests(unittest.TestCase):
         catalog["offers"][-1]["name"] = "325 WOW Coins"
         with self.assertRaises(Review):
             uc_packages(catalog)
+
+    def test_large_uc_packages(self):
+        from .provider import AUTO, RESERVE, uc_packages
+        sizes = (60, 325, 660, 1800, 3850, 8100)
+        for category in (AUTO, RESERVE):
+            catalog = dict(category_id=category, fields=[dict(key="player_id")],
+                           offers=[dict(offer_id=f"{n}_uc", name=f"{n} UC") for n in sizes])
+            packages = uc_packages(catalog)
+            for n in sizes:
+                self.assertEqual(split_uc(n, packages), [n])
+        self.assertEqual(split_uc(16200), [8100, 8100])
+        self.assertEqual(split_uc(8760), [8100, 660])
+        self.assertEqual(split_uc(975), [325, 325, 325])
+        self.assertEqual(split_uc(660, {"60": {}, "325": {}}), [60] * 11)
+
+    def test_8100_single_purchase(self):
+        with pubg.edit() as cfg:
+            cfg["items"][0]["uc"] = 8100
+            cfg["catalog"]["offers"]["8100"] = {"offer_id": "8100_uc"}
+        self.begin("5123456789")
+        self.tick()
+        self.api.buy.assert_called_once()
+        self.assertEqual(self.api.buy.call_args.args[2], 8100)
+        self.assertEqual(self.job()["state"], "done")

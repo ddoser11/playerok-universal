@@ -1,6 +1,7 @@
 import asyncio
 import secrets
 import time
+from collections import Counter
 from html import escape
 
 from aiogram import F, Router
@@ -163,15 +164,21 @@ async def add_lot(message, state):
         if not value.isdecimal() or len(value) > 6:
             raise ValueError
         total = int(value)
-        parts = split_uc(total)
+        offers = pubg.config()["catalog"].get("offers")
+        if not offers:
+            return await home(message, state, "Сначала выберите пакеты UC.")
+        try:
+            parts = split_uc(total, offers)
+        except ValueError as error:
+            return await show(message, state, str(error))
         items, _ = await resolve_item_lines([link])
         item = items[0]
     except Exception:
-        return await show(message, state, "Проверьте ссылку и сумму. Нужна точная комбинация 60 и 325 UC.")
+        return await show(message, state, "Проверьте ссылку и укажите целое количество UC через пробел.")
     if await state.get_state() != PubgStates.lot.state:
         return
     await state.set_state(None)
     await state.update_data(pubg_draft=dict(item, uc=total))
-    plan = " + ".join(f"{n} × {parts.count(n)}" for n in (325, 60) if n in parts)
+    plan = " + ".join(f"{n} × {count}" for n, count in Counter(parts).items())
     await show(message, state, f"<b>{escape(item['name'])}</b>\n{total} UC = {plan}\n"
                "Каждая продажа оплачивается с баланса FazerCards.", [[("Сохранить товар", "save_lot")]])

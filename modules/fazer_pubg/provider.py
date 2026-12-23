@@ -12,15 +12,19 @@ import requests
 AUTO = "pubg_mobile_auto"
 RESERVE = "pubg_mobile_reserve"
 UC_CATEGORIES = (AUTO, RESERVE)
+UC_SIZES = (60, 325, 660, 1800, 3850, 8100)
 
 
 def uc_packages(catalog):
     if catalog["category_id"] not in UC_CATEGORIES or field_key(catalog["fields"]) != "player_id":
         raise Review("Проверьте категорию и поле Player ID в PUBG Mobile.")
     packages = {}
-    for value in ("60", "325"):
+    for size in UC_SIZES:
+        value = str(size)
         matches = [o for o in catalog["offers"] if o["offer_id"] == value + "_uc"
                    and o["name"].strip().upper() == value + " UC"]
+        if not matches and size not in (60, 325):
+            continue
         if len(matches) != 1:
             raise Review(f"Не найден однозначный пакет {value} UC в каталоге.")
         packages[value] = matches[0]
@@ -52,14 +56,31 @@ def key():
     return ""
 
 
-def split_uc(total):
+def split_uc(total, offers=None):
+    """Минимум пакетов с точной суммой из сохранённого каталога."""
     if not isinstance(total, int) or total <= 0:
         raise ValueError("Нужно положительное целое количество UC.")
-    for big in range(total // 325, -1, -1):
-        small, rest = divmod(total - big * 325, 60)
-        if not rest:
-            return [325] * big + [60] * small
-    raise ValueError("Эту сумму нельзя точно собрать из 60 и 325 UC.")
+    sizes = [n for n in reversed(UC_SIZES) if offers is None or str(n) in offers]
+    if total in sizes:
+        return [total]
+    # Все номиналы кратны пяти. Выбор самого крупного пакета не всегда даёт точную сумму.
+    unreachable = total + 1
+    counts = [0] + [unreachable] * (total // 5)
+    choice = [0] * len(counts)
+    for i in range(1, len(counts)):
+        for size in sizes:
+            prev = i - size // 5
+            if prev >= 0 and counts[prev] + 1 < counts[i]:
+                counts[i] = counts[prev] + 1
+                choice[i] = size
+    if total % 5 or not choice[-1]:
+        raise ValueError("Эту сумму нельзя точно собрать из выбранных пакетов UC.")
+    parts = []
+    while total:
+        size = choice[total // 5]
+        parts.append(size)
+        total -= size
+    return parts
 
 
 def field_key(fields):
@@ -117,8 +138,11 @@ class Provider:
         offers = {o["offer_id"]: o for o in data["offers"] if o["offer_id"]}
         if config["category"] in UC_CATEGORIES:
             expected = uc_packages(data)
-            if any(config["offers"][size]["offer_id"] != offer["offer_id"]
-                   for size, offer in expected.items()):
+            # Появление новых пакетов у поставщика не меняет ранее сохранённый план.
+            required = {str(n) for n in parts} if parts else set(config["offers"])
+            if any(size not in expected or size not in config["offers"]
+                   or config["offers"][size]["offer_id"] != expected[size]["offer_id"]
+                   for size in required):
                 raise Review("Выберите пакеты UC заново.")
         total = Decimal(0)
         for size in parts:
