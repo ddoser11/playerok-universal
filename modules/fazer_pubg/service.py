@@ -18,6 +18,7 @@ from .provider import Provider, Retry, Review, split_uc
 
 
 log = logging.getLogger("universal.fazer_pubg")
+PLAYEROK_FIELD_ID = "1ee447d5-4362-6760-9bfb-8e2ccfee79e0"
 PROMPT = "Напишите ваш игровой ID PUBG Mobile для отправки UC. Отправьте только цифры одним сообщением."
 DEFAULT = {"enabled": False, "items": [], "catalog": {}, "since": 0}
 
@@ -36,13 +37,8 @@ def parse_id(text):
 
 
 def obtaining_id(fields):
-    field_id = os.getenv("PUBG_PLAYEROK_FIELD_ID", "").strip()
-    if field_id:
-        candidates = [f for f in fields if f and f.id == field_id]
-    else:
-        candidates = [f for f in fields if f and re.search(
-            r"\b(?:uid|id|айди)\b", f.label or "", re.I)
-            and not re.search(r"server|сервер|зон|region", f.label or "", re.I)]
+    field_id = os.getenv("PUBG_PLAYEROK_FIELD_ID", "").strip() or PLAYEROK_FIELD_ID
+    candidates = [f for f in fields if f and f.id == field_id]
     return parse_id(candidates[0].value) if len(candidates) == 1 else None
 
 

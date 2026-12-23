@@ -50,7 +50,7 @@ class PubgTests(unittest.TestCase):
         self.deal = Deal.model_validate(dict(
             id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
             item=dict(self.item, typename="MyItem"), chat={"id": "chat"}, createdAt=self.now,
-            obtainingFields=[{"id": "uid", "label": "Введите ID игрока", "value": ""}]))
+            obtainingFields=[{"id": "1ee447d5-4362-6760-9bfb-8e2ccfee79e0", "label": "Игровой ID", "value": ""}]))
         bot.account.get_item.return_value = self.deal.item
         bot.sync_client.get_deal.return_value = self.deal
         bot.sync_client.update_deal.return_value = Obj(status=DealStatus.SENT)
@@ -93,6 +93,22 @@ class PubgTests(unittest.TestCase):
         self.api.buy.assert_not_called()
         self.bot.sync_client.update_deal.assert_not_called()
         self.bot.log_to_tg.assert_called_once()
+
+    def test_same_label_wrong_field_requests_chat(self):
+        self.deal.obtaining_fields[0].id = "other"
+        self.begin("5123456789")
+        self.assertEqual(self.job()["state"], "waiting")
+        self.bot.send_message.assert_called_once_with("chat", PROMPT, max_attempts=1)
+        self.api.validate.assert_not_called()
+        self.api.buy.assert_not_called()
+
+    def test_exact_field_over_similar_label(self):
+        field = self.deal.obtaining_fields[0]
+        self.deal.obtaining_fields.append(field.model_copy(update={"id": "other", "value": "9999999999"}))
+        field.label = "Player number"
+        self.begin("5123456789")
+        self.api.validate.assert_called_once_with({"category": "game"}, "5123456789")
+        self.bot.send_message.assert_not_called()
 
     def test_second_valid(self):
         self.begin("ошибка")
