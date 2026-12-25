@@ -154,7 +154,7 @@ class Pubg:
             result = db.execute("""
                 INSERT OR IGNORE INTO jobs(id,seller,buyer,chat,item,amount,lot_since,catalog,state)
                 VALUES (?,?,?,?,?,?,?,?, 'new')""",
-                (deal.id, bot.account.id, deal.user.id, event.chat.id, deal.item.id,
+                (deal.id, bot.account_id, deal.user.id, event.chat.id, deal.item.id,
                  lot["uc"], lot["since"], json.dumps(cfg["catalog"], sort_keys=True)))
             if result.rowcount and late:
                 db.execute("UPDATE jobs SET state='manual',reason='Старая сделка' WHERE id=?", (deal.id,))
@@ -165,12 +165,12 @@ class Pubg:
         msg = event.message
         if (not self.active or not self.bot or not msg.id or not msg.user or not msg.user.id
                 or msg.event or msg.deleted_at or msg.moderator or not event.chat
-                or msg.user.id == self.bot.account.id or not self.config()["enabled"]):
+                or msg.user.id == self.bot.account_id or not self.config()["enabled"]):
             return
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute("""SELECT * FROM jobs WHERE seller=? AND buyer=? AND chat=?
-                               AND state='waiting'""", (self.bot.account.id, msg.user.id, event.chat.id)).fetchall()
+                               AND state='waiting'""", (self.bot.account_id, msg.user.id, event.chat.id)).fetchall()
             if len(rows) != 1 or timestamp(msg.created_at) <= rows[0]["asked"]:
                 return
             row = rows[0]
@@ -203,7 +203,7 @@ class Pubg:
         allowed = (DealStatus.PAID, DealStatus.SENT) if finishing else (DealStatus.PAID,)
         if (not deal or deal.id != job["id"] or deal.status not in allowed
                 or deal.direction != DealDirection.OUT or not deal.user or deal.user.id != job["buyer"]
-                or str(self.bot.account.id) != job["seller"]
+                or str(self.bot.account_id) != job["seller"]
                 or not self.bot.fulfillment.can_issue(deal, NAME, job["item"], job["chat"])):
             raise Review("Статус, покупатель или привязка сделки изменились.")
         return deal
@@ -421,7 +421,7 @@ class Pubg:
             with self.db() as db:
                 jobs = db.execute("""SELECT * FROM jobs WHERE seller=? AND due<=?
                     AND state NOT IN ('waiting','done','manual') ORDER BY rowid""",
-                    (self.bot.account.id, time.time())).fetchall()
+                    (self.bot.account_id, time.time())).fetchall()
             for job in jobs:
                 if stop.is_set() or self.bot.stop_event.is_set() or not self.active:
                     return

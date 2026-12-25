@@ -15,13 +15,13 @@ import requests
 from core import deals, handlers, modules
 from core.fulfillment import Fulfillment, select
 from core.storage import store
-from playerokapi.enums import EventTypes, ItemDealDirections, ItemDealStatuses
-from playerokapi.listener.events import NewDealEvent
+from playerokapi.enums import EventTypes
+from playerokapi.dispatcher.events import NewDealEvent
 from playerokapi.models.deals import Deal
-from playerokapi.models.enums import DealStatus
+from playerokapi.models.enums import DealDirection, DealStatus
 from utils import _rebind_in_obj
 
-from . import reserve, start, telegram
+from . import start, telegram
 from .service import NAME, USERNAME_FIELD_ID, stars
 
 
@@ -45,12 +45,13 @@ class StarsTests(unittest.TestCase):
         stars.save_lot(vars(self.item), 100)
         self.chat = Obj(id="chat")
         self.deal = Obj(id="deal", item=self.item, user=Obj(id="buyer"), chat=self.chat,
-                        status=ItemDealStatuses.PAID, direction=ItemDealDirections.OUT,
+                        status=DealStatus.PAID, direction=DealDirection.OUT,
                         has_problem=False, created_at=datetime.now(timezone.utc).isoformat())
         self.bot = Mock(stop_event=Event())
-        self.bot.account.id = "seller"
-        self.bot.account.get_item.return_value = self.item
-        self.bot.is_blacklisted_event.return_value = False
+        self.bot.account_id = "seller"
+        self.bot.client.get_item = AsyncMock(return_value=self.item)
+        self.bot.call = lambda coro: coro
+        self.bot.is_blacklisted_deal.return_value = False
         self.bot.fulfillment = Fulfillment(self.bot)
         self.fresh = Deal.model_validate(dict(
             id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
@@ -67,9 +68,8 @@ class StarsTests(unittest.TestCase):
 
     def test_core_dispatch_and_no_duplicate(self):
         async def dispatch():
-            event = NewDealEvent(self.deal, self.chat)
+            event = NewDealEvent(deal=self.deal, chat=self.chat)
             await self.bot.fulfillment.route(event)
-            await reserve(self.bot, event)
             self.assertTrue(event._delivery_reserved)
             await self.bot.fulfillment.issue(event)
         asyncio.run(dispatch())
@@ -130,7 +130,7 @@ class StarsTests(unittest.TestCase):
 
     def test_blocked(self):
         self.queue()
-        self.bot.is_blacklisted_event.return_value = True
+        self.bot.is_blacklisted_deal.return_value = True
         self.tick()
         self.api.assert_not_called()
         self.assertEqual(stars.history()[0][2], "review")
@@ -180,7 +180,7 @@ class StarsTests(unittest.TestCase):
             asyncio.run(modules._enable_module(self.module))
             self.assertTrue(stars.active)
             self.assertEqual(worker.call_count, 2)
-            self.assertEqual(handlers.get_playerok_event_handlers()[EventTypes.NEW_DEAL], [reserve])
+            self.assertEqual(handlers.get_playerok_event_handlers()[EventTypes.NEW_DEAL], [])
             asyncio.run(modules._disable_module(self.module))
 
     def test_stars_command(self):

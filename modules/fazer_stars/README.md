@@ -1,6 +1,6 @@
 # Telegram Stars через FazerCards
 
-Модуль для Playerok Universal 2.0.2. Использует клиент PlayerokAPI 2.0, штатный выбор исполнителя сделки и отдельную очередь SQLite. Дополнительных зависимостей сверх корневого requirements.txt нет.
+Модуль для Playerok Universal 2.1. Использует клиент PlayerokAPI 2.1, штатный выбор исполнителя сделки и отдельную очередь SQLite. Дополнительных зависимостей сверх корневого requirements.txt нет.
 
 ## Запуск
 

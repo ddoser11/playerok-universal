@@ -7,7 +7,7 @@ from aiogram import Router
 from aiogram.filters import Command
 
 from core import access
-from playerokapi.enums import ItemDealDirections, ItemDealStatuses
+from playerokapi.models.enums import DealDirection, DealStatus
 
 NAME = "ucfields"
 PREFIX = "🔎 UC"
@@ -35,9 +35,9 @@ def inspect_fields(account, arg):
             return "Пришлите /ucfields и ссылку на сделку Playerok через пробел."
         ids = [match[1]]
     else:
-        page = account.get_deals(direction=ItemDealDirections.OUT, count=24,
-                                 statuses=[ItemDealStatuses.CONFIRMED, ItemDealStatuses.CONFIRMED_AUTOMATICALLY])
-        ids = [d.id for d in page.deals if d and d.item and
+        page = account.get_deals(direction=DealDirection.OUT, count=24,
+                                 statuses=[DealStatus.CONFIRMED, DealStatus.CONFIRMED_AUTOMATICALLY])
+        ids = [d.id for d in page.items if d and d.item and
                re.search(r"pubg|пубг|uc(?![a-z])|юс", d.item.name or "", re.I)][:3]
     if not ids:
         return "Среди последних 24 завершённых продаж UC не нашёл. Отправьте /ucfields и ссылку на сделку через пробел."
@@ -45,7 +45,7 @@ def inspect_fields(account, arg):
     for n, deal_id in enumerate(ids, 1):
         try:
             deal = account.get_deal(deal_id)
-            if not deal or deal.id != deal_id or deal.direction != ItemDealDirections.OUT:
+            if not deal or deal.id != deal_id or deal.direction != DealDirection.OUT:
                 lines.append(f"Продажа {n} · недоступна")
                 continue
             fields = [f for f in deal.obtaining_fields or [] if f]
@@ -64,7 +64,7 @@ async def show(message, command):
     if not module or not module.enabled or not access.is_private(message) or not access.is_owner(message):
         return
     from plbot.playerokbot import get_playerok_bot
-    account = getattr(get_playerok_bot(), "account", None)
+    account = getattr(get_playerok_bot(), "sync_client", None)
     if not account:
         return await message.answer("Playerok пока не подключён.")
     try:

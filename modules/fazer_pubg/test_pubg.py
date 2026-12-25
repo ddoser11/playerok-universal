@@ -16,7 +16,7 @@ from playerokapi.dispatcher.events import NewMessageEvent
 from playerokapi.models import ChatMessage, Chat, Deal
 from playerokapi.models.enums import DealStatus
 
-from . import on_message, reserve, telegram
+from . import on_message, telegram
 from .provider import AUTO, Provider, Rejected, Retry, split_uc
 from .service import CORRECTION, NAME, PROMPT, pubg
 
@@ -27,8 +27,8 @@ class PubgTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         bot = self.bot = Mock(stop_event=Event())
-        bot.account.id = "seller"
-        bot.is_blacklisted_event.return_value = False
+        bot.account_id = "seller"
+        bot.is_blacklisted_deal.return_value = False
         bot.fulfillment = Fulfillment(bot)
         self.enterContext(patch.multiple(pubg, path=root / "jobs.db", settings=str(root / "config.json"),
                                          active=True, bot=bot, stop=Event()))
@@ -53,7 +53,8 @@ class PubgTests(unittest.TestCase):
             id="deal", status="PAID", direction="OUT", hasProblem=False, user={"id": "buyer"},
             item=dict(self.item, typename="MyItem"), chat={"id": "chat"}, createdAt=self.now,
             obtainingFields=[{"id": "1ee447d5-4362-6760-9bfb-8e2ccfee79e0", "label": "Игровой ID", "value": ""}]))
-        bot.account.get_item.return_value = self.deal.item
+        bot.client.get_item = AsyncMock(return_value=self.deal.item)
+        bot.call = lambda coro: coro
         bot.sync_client.get_deal.return_value = self.deal
         bot.sync_client.update_deal.return_value = Obj(status=DealStatus.SENT)
         bot.send_message.return_value = Obj(created_at=self.now)
@@ -295,11 +296,30 @@ class PubgTests(unittest.TestCase):
     def test_dispatch(self):
         async def route():
             await self.bot.fulfillment.route(self.event)
-            await reserve(self.bot, self.event)
             self.assertTrue(self.event._delivery_reserved)
             await self.bot.fulfillment.issue(self.event)
         asyncio.run(route())
         self.assertTrue(pubg.recovery("deal")[0])
+
+    def test_item_timeout_keeps_bound_delivery_reserved(self):
+        self.bot.client.get_item.side_effect = TimeoutError()
+        asyncio.run(self.bot.fulfillment.route(self.event))
+        self.assertTrue(self.event._delivery_reserved)
+        self.assertIsNone(self.job())
+        self.api.buy.assert_not_called()
+
+    def test_missing_item_defers_auto_confirmation(self):
+        self.deal.item = None
+        asyncio.run(self.bot.fulfillment.route(self.event))
+        self.assertTrue(self.event._confirm_later)
+        self.assertIsNone(self.job())
+
+    def test_unrelated_item_keeps_normal_delivery(self):
+        self.deal.item.id = self.deal.item.slug = "other"
+        self.deal.item.name = "Other product"
+        asyncio.run(self.bot.fulfillment.route(self.event))
+        self.assertFalse(getattr(self.event, "_delivery_reserved", False))
+        self.assertIsNone(self.event._fulfillment)
 
     def test_command(self):
         message = Message(message_id=5, date=0, chat={"id": 1, "type": "private"},
