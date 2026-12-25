@@ -1,0 +1,6 @@
+NAME = "fazer_mlbb"
+PREFIX = "💎 MLBB RU"
+VERSION = "1.0.0"
+DESCRIPTION = "Алмазы Mobile Legends RU через FazerCards. Управление в личке по /mlbb."
+AUTHORS = "ddoser11"
+LINKS = "https://github.com/ddoser11/playerok-universal"

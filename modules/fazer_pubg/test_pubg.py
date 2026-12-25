@@ -16,7 +16,8 @@ from playerokapi.dispatcher.events import NewMessageEvent
 from playerokapi.models import ChatMessage, Chat, Deal
 from playerokapi.models.enums import DealStatus
 
-from . import on_message, telegram
+from . import on_message
+from .telegram import panel as telegram
 from .provider import AUTO, Provider, Rejected, Retry, split_uc
 from .service import CORRECTION, NAME, PROMPT, pubg
 
@@ -140,7 +141,7 @@ class PubgTests(unittest.TestCase):
         self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
 
         self.bot.send_message.assert_called_once_with(
-            "chat", telegram.DEFAULT_MESSAGE.replace("{quantity}", "180"), max_attempts=1)
+            "chat", pubg.default_message.replace("{quantity}", "180"), max_attempts=1)
 
     def test_custom_message(self):
         state = AsyncMock()
