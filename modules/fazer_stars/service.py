@@ -16,6 +16,7 @@ from core.storage import store
 from core.utils import run_loop
 from playerokapi.models.enums import DealDirection, DealStatus
 from .meta import NAME
+from . import manual
 
 
 logger = getLogger("universal.fazer_stars")
@@ -69,6 +70,12 @@ class FazerStars:
                 db.execute("ALTER TABLE lots ADD COLUMN name_since REAL")
             db.execute("CREATE TABLE IF NOT EXISTS activation (id INTEGER PRIMARY KEY, since REAL NOT NULL)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
+            manual.initialize(db)
+            if "sale_created_at" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN sale_created_at REAL")
+                db.execute("UPDATE orders SET sale_created_at=updated_at WHERE state='queued'")
+            if "username" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN username TEXT")
             if "lot_id" not in columns:
                 db.execute("ALTER TABLE orders ADD COLUMN lot_id INTEGER")
             if "reason" not in columns:
@@ -257,9 +264,9 @@ class FazerStars:
             return
         with closing(sqlite3.connect(self.path)) as db, db:
             inserted = db.execute(
-                "INSERT OR IGNORE INTO orders (deal_id, chat_id, quantity, state, updated_at, lot_id, matched_name, item_id) "
-                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
-                (deal.id, chat_id, quantity, time.time(), lot_id, matched_name, deal.item.id),
+                "INSERT OR IGNORE INTO orders (deal_id, chat_id, quantity, state, updated_at, lot_id, matched_name, item_id, sale_created_at) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+                (deal.id, chat_id, quantity, time.time(), lot_id, matched_name, deal.item.id, created_at.timestamp()),
             ).rowcount
         logger.info("FazerCards: сделка %s, %s", deal.id, "добавлена в очередь" if inserted else "уже в базе")
 
@@ -299,12 +306,12 @@ class FazerStars:
         result = response.json()
         if result.get("ok") is not True:
             raise ValueError("API не подтвердил запрос")
-        return result if path == "/balance" else result["order"]
+        return result if path in ("/balance", "/telegram/stars") else result["order"]
 
     def _record_order(self, bot, deal_id, order_id, status):
         if status == "completed":
             self._set_state(deal_id, "delivered", order_id)
-        elif status in ("created", "processing"):
+        elif status in ("created", "processing", "pending"):
             self._set_state(deal_id, "pending", order_id)
         else:
             reason = f"заказ {order_id} требует проверки в кабинете FazerCards"
@@ -345,11 +352,23 @@ class FazerStars:
             db.execute("BEGIN IMMEDIATE")
             if stop.is_set() or bot.stop_event.is_set() or not self.active or not self.enabled:
                 return
+            username = "@" + username.lstrip("@")
+            # Пока автоматический заказ ждал в очереди, владелец мог выдать его вручную.
+            overlap = db.execute("""
+                SELECT 1 FROM manual_stars m JOIN orders o ON o.deal_id=?
+                WHERE m.username=? COLLATE NOCASE AND m.quantity=o.quantity
+                AND m.created>=o.sale_created_at AND m.state!='failed' LIMIT 1
+            """, (deal_id, username)).fetchone()
+            status = "review" if overlap else "submitting"
+            reason = "Есть ручная отправка на этого получателя. Проверь ручные заказы." if overlap else None
             if not db.execute(
-                "UPDATE orders SET state='submitting', updated_at=? WHERE deal_id=? AND state='queued'",
-                (time.time(), deal_id),
+                "UPDATE orders SET state=?, username=?, updated_at=?, reason=? WHERE deal_id=? AND state='queued'",
+                (status, username, time.time(), reason, deal_id),
             ).rowcount:
                 return
+        if overlap:
+            self._notify(bot, deal_id, reason)
+            return
         try:
             order = self._request(
                 "POST", "/telegram/stars/buy", deal_id=deal_id,

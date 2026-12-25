@@ -91,6 +91,16 @@ class StarsTests(unittest.TestCase):
         self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
         self.bot.send_message.assert_called_once()
 
+    def test_manual_send_while_queued(self):
+        self.queue()
+        with closing(sqlite3.connect(stars.path)) as db, db:
+            db.execute("""INSERT INTO manual_stars(token,owner,username,quantity,cost,created,account,state)
+                          VALUES ('token',1,'@Buyer',100,'1.5',?,'tag','done')""",
+                       (datetime.now(timezone.utc).timestamp(),))
+        self.tick()
+        self.api.assert_not_called()
+        self.assertEqual(stars.history()[0][2], "review")
+
     def test_uncertain_payment(self):
         self.queue()
         self.api.side_effect = requests.Timeout()

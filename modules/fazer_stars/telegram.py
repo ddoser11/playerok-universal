@@ -13,10 +13,14 @@ from core import access
 from tgbot.callback_datas import MenuNavigation
 from tgbot.helpful import resolve_item_lines, throw_float_message
 
+from . import manual
 from .service import DEFAULT_MESSAGE, stars as service
 
 
 class StarsStates(StatesGroup):
+    manual = State()
+    pricing = State()
+    pay = State()
     key = State()
     link = State()
     quantity = State()
@@ -83,6 +87,7 @@ async def home(event, state, note=""):
         text += "\n\n" + escape(note)
     await show(event, state, text, [
         [button("⏸ Приостановить" if enabled else "▶️ Включить", "off" if enabled else "on")],
+        [button("⭐ Отправить вручную", "manual"), button("📦 Ручные заказы", "manual_orders")],
         [button("🔑 Ключ API", "key"), button("💰 Баланс", "balance")],
         [button("➕ Добавить товар", "add"), button("🛍 Товары", "lots")],
         [button("📋 История", "history"), button("⚠️ Ошибки", "errors")],
@@ -111,6 +116,86 @@ async def lots(callback, state, page):
     await show(callback, state, text, rows)
 
 
+MANUAL_STATUS = {"done": "✅ Доставлено", "pending": "⏳ В обработке",
+                 "unknown": "⚠️ Результат неизвестен", "failed": "❌ Не выполнено"}
+
+
+async def manual_orders(event, state, note="", page=0):
+    await state.set_state(None)
+    await state.update_data(stars_draft=None)
+    orders = manual.history(service, event.from_user.id, page)
+    lines = ["<b>📦 Ручные отправки</b>", escape(note)]
+    rows = []
+    for token, username, quantity, status, remote in orders[:10]:
+        lines.append(f"{username} · {quantity} ⭐ · {MANUAL_STATUS[status]} · {remote or 'без номера'}")
+        if remote and status in ("pending", "unknown"):
+            rows.append([button(f"🔄 Проверить {remote}", f"check:{token}:{page}")])
+    nav = []
+    if page:
+        nav.append(button("←", f"manual_orders:{page - 1}"))
+    if len(orders) > 10:
+        nav.append(button("→", f"manual_orders:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if not orders:
+        lines.append("Ручных отправок пока нет.")
+    rows.append([button("⬅️ Назад", "home")])
+    await show(event, state, "\n".join(lines), rows)
+
+
+@router.message(StarsStates.manual, F.text, ~F.text.startswith("/"))
+async def manual_input(message, state):
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 6:
+        return await show(message, state, "Отправь одним сообщением, например <code>@username 100</code>.")
+    await state.set_state(StarsStates.pricing)
+    try:
+        draft = await asyncio.to_thread(manual.quote, service, message.from_user.id, parts[0], int(parts[1]))
+    except manual.ManualError as exc:
+        error = str(exc)
+    except Exception:
+        error = "Не удалось получить цену или баланс. Оплата не отправлена."
+    else:
+        error = None
+    if await state.get_state() != StarsStates.pricing.state:
+        return
+    if error:
+        await state.set_state(StarsStates.manual)
+        return await show(message, state, escape(error) + "\nПопробуй ещё раз.")
+    text = (f"<b>Отправить {draft['quantity']} ⭐ получателю {draft['username']}?</b>\n\n"
+            f"Расчётная стоимость · {draft['cost']} USD\nБаланс · {draft['balance']} USD\n\n"
+            "Это отдельная покупка с баланса FazerCards. Статус сделки Playerok не изменится. "
+            "Проверь, что заказ ещё не оплачен. Подтверждение действует 2 минуты.")
+    if draft["similar"]:
+        status, remote = draft["similar"]
+        label = STATUS.get(status, MANUAL_STATUS.get(status, status))
+        text += f"\n\n⚠️ Есть похожий заказ · {escape(remote or 'без номера')} · {escape(label)}."
+    await state.update_data(stars_draft=draft)
+    await state.set_state(StarsStates.pay)
+    await show(message, state, text, [
+        [button(f"Оплатить и отправить {draft['quantity']} ⭐", "pay:" + draft["token"])],
+        [button("Отмена", "home")],
+    ])
+
+
+async def pay(callback, state, args):
+    draft = (await state.get_data()).get("stars_draft")
+    if (await state.get_state() != StarsStates.pay.state or not draft
+            or args != [draft.get("token")] or draft.get("owner") != callback.from_user.id):
+        return await callback.answer("Подтверждение устарело.", show_alert=True)
+    await state.set_state(None)
+    await state.update_data(stars_draft=None)
+    await callback.answer("Отправляю запрос в FazerCards…")
+    try:
+        status, remote = await asyncio.to_thread(manual.send, service, callback.from_user.id, draft)
+        note = f"{MANUAL_STATUS[status]} · {remote} · {draft['username']} · {draft['quantity']} ⭐"
+    except manual.ManualError as exc:
+        note = str(exc)
+    except Exception:
+        note = "Не удалось проверить результат. Сверь оплату перед повтором."
+    await manual_orders(callback, state, note)
+
+
 @router.callback_query(F.data.startswith("stars:"))
 async def navigate(callback: CallbackQuery, state: FSMContext):
     stars = service
@@ -118,6 +203,25 @@ async def navigate(callback: CallbackQuery, state: FSMContext):
     if accent and callback.message.message_id != accent:
         return await callback.answer("Меню устарело. Открой /stars заново.", show_alert=True)
     _, action, *args = callback.data.split(":")
+    if action == "pay":
+        return await pay(callback, state, args)
+    if action == "manual":
+        if not stars.api_key:
+            return await home(callback, state, "Сначала укажи ключ API FazerCards.")
+        await state.update_data(stars_draft=None)
+        await state.set_state(StarsStates.manual)
+        return await show(callback, state, "<b>⭐ Ручная отправка</b>\n\nОтправь @username и количество звёзд "
+                          "одним сообщением, например <code>@username 100</code>.\n"
+                          "От 50 до 100 000 ⭐. Перед списанием бот покажет стоимость и запросит подтверждение.")
+    if action == "manual_orders":
+        return await manual_orders(callback, state, page=int(args[0]) if args and args[0].isdigit() else 0)
+    if action == "check" and len(args) == 2 and args[1].isdigit():
+        try:
+            status, remote = await asyncio.to_thread(manual.refresh, stars, callback.from_user.id, args[0])
+            note = f"{remote} · {MANUAL_STATUS[status]}"
+        except Exception:
+            note = "Не удалось получить статус. Повтори проверку позже."
+        return await manual_orders(callback, state, note, int(args[1]))
     if action == "save":
         draft = (await state.get_data()).get("stars_draft")
         if await state.get_state() != StarsStates.confirm.state or not draft or args != [draft["token"]]:
