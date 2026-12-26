@@ -30,6 +30,7 @@ class StarsStates(StatesGroup):
 
 router = Router()
 STATUS = {
+    "asking": "запрос @username", "waiting": "ждём @username", "reply": "проверяем ответ",
     "queued": "в очереди", "submitting": "создаётся заказ", "pending": "в обработке",
     "delivered": "доставлено, обновляем Playerok", "done": "отправлено", "review": "проверить вручную",
 }

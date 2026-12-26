@@ -3,6 +3,7 @@ import asyncio
 
 from playerokapi import Router
 
+from . import dialog
 from .meta import AUTHORS, DESCRIPTION, LINKS, NAME, PREFIX, VERSION
 from .service import stars
 from .telegram import router, register_command
@@ -46,3 +47,9 @@ BOT_EVENT_HANDLERS = {
 }
 PLAYEROK_ROUTERS = [playerok_router]
 TELEGRAM_BOT_ROUTERS = [router]
+
+
+@playerok_router.new_message()
+async def on_message(event):
+    if stars.active:
+        await asyncio.to_thread(dialog.receive, stars, event)

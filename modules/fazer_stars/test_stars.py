@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace as Obj
@@ -16,12 +16,13 @@ from core import deals, handlers, modules
 from core.fulfillment import Fulfillment, select
 from core.storage import store
 from playerokapi.enums import EventTypes
-from playerokapi.dispatcher.events import NewDealEvent
+from playerokapi.dispatcher.events import NewDealEvent, NewMessageEvent
+from playerokapi.models import ChatMessage, Chat
 from playerokapi.models.deals import Deal
 from playerokapi.models.enums import DealDirection, DealStatus
 from utils import _rebind_in_obj
 
-from . import start, telegram
+from . import on_message, start, telegram
 from .service import NAME, USERNAME_FIELD_ID, stars
 
 
@@ -131,12 +132,106 @@ class StarsTests(unittest.TestCase):
         stars.initialize()
         self.assertTrue(stars.matches_item(Obj(id="next")))
 
-    def test_wrong_recipient(self):
+    def ask(self, field=None):
+        stars.bot = self.bot
         self.queue()
-        self.fresh.obtaining_fields[0].value = "bad username"
+        if field is None:
+            self.fresh.obtaining_fields = []
+        else:
+            self.fresh.obtaining_fields[0].value = field
+        self.asked = datetime.now(timezone.utc)
+        self.bot.send_message.return_value = Obj(created_at=self.asked)
         self.tick()
         self.api.assert_not_called()
+        self.assertEqual(stars.history()[0][2], "waiting")
+        self.assertIn("100 Telegram Stars", self.bot.send_message.call_args.args[1])
+
+    def reply(self, text, n=1, user="buyer", chat="chat", **kw):
+        msg = ChatMessage(id=str(n), text=text, user={"id": user},
+                          created_at=self.asked + timedelta(seconds=n), **kw)
+        asyncio.run(on_message(NewMessageEvent(message=msg, chat=Chat(id=chat))))
+        self.tick()
+
+    def test_wrong_recipient(self):
+        self.ask("bad username")
+        self.api.return_value = {"id": "ord-1", "status": "completed"}
+        self.reply("@right_name")
+        self.assertEqual(self.api.call_args.kwargs["payload"], {"telegram_username":"@right_name", "quantity":100})
+        self.tick()
+        self.assertEqual(stars.history()[0][2], "done")
+        self.bot.sync_client.update_deal.assert_called_once_with("deal", DealStatus.SENT)
+        self.reply("@right_name")
+        self.api.assert_called_once()
+
+    def test_wait_across_restart_and_second_reply(self):
+        self.ask("")
+        self.reply("hello")
+        self.assertEqual(self.bot.send_message.call_count, 2)
+        self.assertEqual(stars.history()[0][2], "waiting")
+        stars.initialize()
+        self.reply("hello")  # дубликат первого сообщения
+        self.assertEqual(stars.history()[0][2], "waiting")
+        self.api.return_value = {"id": "ord-2", "status": "processing"}
+        self.reply("https://t.me/Buyer_Name/", 2)
+        self.assertEqual(self.api.call_args.kwargs["payload"]["telegram_username"], "@Buyer_Name")
+        self.assertEqual(stars.history()[0][2], "pending")
+        self.bot.sync_client.update_deal.assert_not_called()
+
+    def test_invalid_twice(self):
+        self.ask()
+        self.reply("@first @second")
+        self.reply("t.me/someone/123", 2)
+        self.reply("@correct", 3)
+        self.assertEqual(self.bot.send_message.call_count, 2)
         self.assertEqual(stars.history()[0][2], "review")
+        self.bot.log_to_tg.assert_called_once()
+        self.api.assert_not_called()
+
+    def test_ignore_unrelated_messages(self):
+        self.ask()
+        self.reply("@other", -1)
+        self.reply("@other", user="other")
+        self.reply("@other", user="seller")
+        self.reply("@other", chat="other")
+        self.reply("@other", deal={"id":"other"})
+        self.reply("@other", is_auto_response=True)
+        self.reply("@other", deleted_at=self.asked)
+        self.assertEqual(stars.history()[0][2], "waiting")
+        self.api.assert_not_called()
+
+    def test_refund_while_waiting(self):
+        self.ask()
+        self.fresh.status = DealStatus.ROLLED_BACK
+        self.reply("@correct")
+        self.assertEqual(stars.history()[0][2], "review")
+        self.api.assert_not_called()
+
+    def test_ambiguous_chat(self):
+        self.ask()
+        self.deal.id = self.fresh.id = "second"
+        self.queue()
+        self.tick()
+        self.assertEqual([row[2] for row in stars.history()], ["review", "review"])
+        self.reply("@correct")
+        self.bot.send_message.assert_called_once()
+        self.api.assert_not_called()
+
+    def test_field_link_without_dialog(self):
+        self.queue()
+        self.fresh.obtaining_fields[0].value = "t.me/right_name"
+        self.api.return_value = {"id": "ord-3", "status": "processing"}
+        self.tick()
+        self.bot.send_message.assert_not_called()
+        self.assertEqual(self.api.call_args.kwargs["payload"]["telegram_username"], "@right_name")
+
+    def test_no_dialog_after_post_failure(self):
+        self.ask()
+        self.api.side_effect = requests.ConnectionError()
+        self.reply("@correct")
+        self.reply("@correct", 2)
+        self.assertEqual(stars.history()[0][2], "review")
+        self.bot.send_message.assert_called_once()
+        self.api.assert_called_once()
 
     def test_blocked(self):
         self.queue()

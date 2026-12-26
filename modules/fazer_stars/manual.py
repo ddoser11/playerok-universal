@@ -24,7 +24,7 @@ def account_tag(key):
 
 
 def quote(service, owner, username, quantity):
-    from .service import USERNAME_PATTERN
+    from .dialog import USERNAME_PATTERN
 
     if not USERNAME_PATTERN.fullmatch(username) or type(quantity) is not int or not 50 <= quantity <= 100_000:
         raise ManualError("Проверь @username и количество от 50 до 100 000.")

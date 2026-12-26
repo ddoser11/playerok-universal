@@ -1,6 +1,6 @@
 NAME = "fazer_stars"
 PREFIX = "⭐ FazerCards"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 DESCRIPTION = "Ручная и автоматическая выдача Telegram Stars через FazerCards. Управление в личке по /stars."
 AUTHORS = "ddoser11"
 LINKS = "https://github.com/ddoser11/playerok-universal"

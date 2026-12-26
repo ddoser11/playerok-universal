@@ -16,13 +16,12 @@ from core.storage import store
 from core.utils import run_loop
 from playerokapi.models.enums import DealDirection, DealStatus
 from .meta import NAME
-from . import manual
+from . import dialog, manual
 
 
 logger = getLogger("universal.fazer_stars")
 API_URL = "https://api.fzr.cards/api/v2"
 USERNAME_FIELD_ID = "1f08f3fc-591e-6570-1108-e98baa64df0c"
-USERNAME_PATTERN = re.compile(r"@?[A-Za-z][A-Za-z0-9_]{3,31}")
 ORDER_ID_PATTERN = re.compile(r"ord-[0-9]+")
 DEFAULT_MESSAGE = "Отправлено {quantity} Telegram Stars. Проверьте баланс звёзд в Telegram."
 
@@ -45,6 +44,7 @@ class FazerStars:
         self.bot = None
         self.stop_event = Event()
         self.lock = RLock()
+        self.dialog_lock = RLock()
         self._last_links = None
         self.links = str(Path(__file__).parent / "module_settings" / "links.json")
 
@@ -71,6 +71,7 @@ class FazerStars:
             db.execute("CREATE TABLE IF NOT EXISTS activation (id INTEGER PRIMARY KEY, since REAL NOT NULL)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
             manual.initialize(db)
+            dialog.initialize(db, columns)
             if "sale_created_at" not in columns:
                 db.execute("ALTER TABLE orders ADD COLUMN sale_created_at REAL")
                 db.execute("UPDATE orders SET sale_created_at=updated_at WHERE state='queued'")
@@ -132,7 +133,7 @@ class FazerStars:
         with closing(sqlite3.connect(self.path)) as db, db:
             if key == "api_key":
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT 1 FROM orders WHERE state IN ('queued','submitting','pending') LIMIT 1").fetchone():
+                if db.execute("SELECT 1 FROM orders WHERE state IN ('queued','reply','submitting','pending') LIMIT 1").fetchone():
                     raise ValueError("Дождись завершения текущих заказов перед заменой ключа.")
             db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
             if key == "enabled" and value == "1":
@@ -318,12 +319,16 @@ class FazerStars:
             self._set_state(deal_id, "review", order_id, reason)
             self._notify(bot, deal_id, reason)
 
-    def _submit(self, bot, deal_id, quantity, lot_id, matched_name, item_id, chat_id, stop):
+    def _submit(self, bot, row, stop):
+        deal_id, quantity, state = row["deal_id"], row["quantity"], row["state"]
+        item_id, chat_id = row["item_id"], row["chat_id"]
+        lot_id, matched_name = row["lot_id"], row["matched_name"]
         deal = bot.sync_client.get_deal(deal_id)
         if stop.is_set():
             return
         if (not deal or deal.id != deal_id or deal.status is not DealStatus.PAID
                 or deal.direction is not DealDirection.OUT or deal.has_problem or not item_id
+                or (state == "reply" and (bot.account_id != row["seller"] or not deal.user or deal.user.id != row["buyer"]))
                 or not bot.fulfillment.can_issue(deal, NAME, item_id, chat_id)):
             self._review(bot, deal_id, "сделка больше не подходит для автовыдачи")
             return
@@ -342,17 +347,18 @@ class FazerStars:
         if not self.enabled or not valid:
             self._review(bot, deal_id, "выдача приостановлена или привязка изменена, проверь заказ вручную")
             return
-        fields = [field for field in (deal.obtaining_fields or []) if field and field.id == USERNAME_FIELD_ID]
-        username = (fields[0].value or "").strip() if len(fields) == 1 else ""
-        if not USERNAME_PATTERN.fullmatch(username):
-            self._review(bot, deal_id, "у покупателя отсутствует корректный @username в поле «Получение»")
-            return
+        if state == "reply":
+            username = dialog.parse_username(row["username"], chat=True)
+        else:
+            fields = [f for f in (deal.obtaining_fields or []) if f and f.id == USERNAME_FIELD_ID]
+            username = dialog.parse_username(fields[0].value) if len(fields) == 1 else None
+        if not username:
+            return dialog.ask(self, bot, deal, chat_id, quantity, state, stop)
         # Резервируем отправку атомарно даже при перезагрузке модуля.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if stop.is_set() or bot.stop_event.is_set() or not self.active or not self.enabled:
                 return
-            username = "@" + username.lstrip("@")
             # Пока автоматический заказ ждал в очереди, владелец мог выдать его вручную.
             overlap = db.execute("""
                 SELECT 1 FROM manual_stars m JOIN orders o ON o.deal_id=?
@@ -362,8 +368,8 @@ class FazerStars:
             status = "review" if overlap else "submitting"
             reason = "Есть ручная отправка на этого получателя. Проверь ручные заказы." if overlap else None
             if not db.execute(
-                "UPDATE orders SET state=?, username=?, updated_at=?, reason=? WHERE deal_id=? AND state='queued'",
-                (status, username, time.time(), reason, deal_id),
+                "UPDATE orders SET state=?, username=?, updated_at=?, reason=? WHERE deal_id=? AND state=? AND order_id IS NULL",
+                (status, username, time.time(), reason, deal_id, state),
             ).rowcount:
                 return
         if overlap:
@@ -372,7 +378,7 @@ class FazerStars:
         try:
             order = self._request(
                 "POST", "/telegram/stars/buy", deal_id=deal_id,
-                payload={"telegram_username": "@" + username.lstrip("@"), "quantity": quantity},
+                payload={"telegram_username": username, "quantity": quantity},
             )
             order_id = order.get("id")
             if not isinstance(order_id, str) or not ORDER_ID_PATTERN.fullmatch(order_id):
@@ -404,25 +410,29 @@ class FazerStars:
 
     def _process_orders(self, bot, stop):
         with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
             orders = db.execute("""
-                SELECT deal_id, chat_id, quantity, state, order_id, lot_id, matched_name, item_id FROM orders
-                WHERE state IN ('queued', 'submitting', 'pending', 'delivered')
+                SELECT * FROM orders
+                WHERE state IN ('queued', 'asking', 'reply', 'submitting', 'pending', 'delivered')
                 ORDER BY updated_at LIMIT 12
             """).fetchall()
-        for deal_id, chat_id, quantity, state, order_id, lot_id, matched_name, item_id in orders:
+        for row in orders:
+            deal_id, state, order_id = row["deal_id"], row["state"], row["order_id"]
             if stop.is_set() or bot.stop_event.is_set():
                 return
             try:
-                if state == "submitting":
+                if state == "asking":
+                    self._review(bot, deal_id, "отправка запроса @username прервалась, проверь чат")
+                elif state == "submitting":
                     self._review(bot, deal_id, "отправка запроса прервалась, проверь заказ в FazerCards")
                 elif state == "delivered":
-                    self._finish(bot, deal_id, chat_id, quantity)
+                    self._finish(bot, deal_id, row["chat_id"], row["quantity"])
                 elif not self.api_key:
                     self._review(bot, deal_id, "не задан FAZER_API_KEY")
-                elif state == "queued" and not item_id:
+                elif state in ("queued", "reply") and not row["item_id"]:
                     self._review(bot, deal_id, "старый заказ без ID товара, проверь вручную")
-                elif state == "queued":
-                    self._submit(bot, deal_id, quantity, lot_id, matched_name, item_id, chat_id, stop)
+                elif state in ("queued", "reply"):
+                    self._submit(bot, row, stop)
                 elif state == "pending":
                     order = self._request("GET", f"/orders/{order_id}")
                     if order.get("id") != order_id:
