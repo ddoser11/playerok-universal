@@ -66,7 +66,29 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(stars.history(), [])
         self.assertEqual(len(self.posts), 1)
 
-    def test_timeout_once_even_after_restart(self):
+    @patch("modules.fazer_stars.service.time.sleep")
+    def test_connection_retry(self, sleep):
+        draft = self.quote()
+        self.http.reset_mock()
+        self.http.side_effect = [requests.ConnectionError(), Mock(
+            status_code=200, json=lambda: dict(ok=True, order=dict(id="ord-55", status="processing"))
+        )]
+        self.assertEqual(manual.send(stars, 1, draft), ("pending", "ord-55"))
+        sleep.assert_called_once_with(1)
+        first, retry = self.http.call_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual(first.kwargs["headers"]["Idempotency-Key"], "playerok-stars-manual-" + draft["token"])
+
+    def test_http_error_no_retry(self):
+        draft = self.quote()
+        self.http.reset_mock()
+        self.http.side_effect = [Mock(status_code=503)]
+        with self.assertRaises(manual.ManualError):
+            manual.send(stars, 1, draft)
+        self.http.assert_called_once()
+
+    @patch("modules.fazer_stars.service.time.sleep")
+    def test_timeout_retry_only_once_even_after_restart(self, sleep):
         draft = self.quote()
         self.timeout = True
         with self.assertRaises(manual.ManualError):
@@ -75,7 +97,9 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(manual.history(stars, 1)[0][3], "unknown")
         with self.assertRaises(manual.ManualError):
             manual.send(stars, 1, draft)
-        self.assertEqual(len(self.posts), 1)
+        sleep.assert_called_once_with(1)
+        first, retry = self.posts
+        self.assertEqual(first, retry)
 
     def test_concurrent_clicks(self):
         draft = self.quote()

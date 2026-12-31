@@ -102,6 +102,18 @@ class StarsTests(unittest.TestCase):
         self.api.assert_not_called()
         self.assertEqual(stars.history()[0][2], "review")
 
+    def test_auto_buy_retries_interrupted_response(self):
+        self.queue()
+        self.api.side_effect = type(stars)._request.__get__(stars)
+        response = Mock(status_code=200, json=lambda: dict(ok=True, order=dict(id="ord-12", status="processing")))
+        with patch("requests.request", side_effect=[requests.exceptions.ChunkedEncodingError(), response]) as http, \
+                patch("modules.fazer_stars.service.time.sleep"):
+            self.tick()
+        first, retry = http.call_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual(first.kwargs["headers"]["Idempotency-Key"], "playerok-stars-deal")
+        self.assertEqual(stars.history()[0][2], "pending")
+
     def test_uncertain_payment(self):
         self.queue()
         self.api.side_effect = requests.Timeout()

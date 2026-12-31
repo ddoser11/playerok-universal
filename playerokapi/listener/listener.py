@@ -59,6 +59,8 @@ class EventListener:
 
         self._state_lock = RLock()
         self._send_lock = Lock()
+        self._subscription_lock = Lock()
+        self._next_subscription = 0.0
 
         self.ws_workers = 12
         self._ws_queue = Queue()
@@ -317,7 +319,41 @@ class EventListener:
                 }
             }))
 
+    def _subscription_error(self, msg):
+        errors = msg.get("payload")
+        delay = 0
+        for error in errors if isinstance(errors, list) else [errors]:
+            ext = error.get("extensions") if isinstance(error, dict) else None
+            if not isinstance(ext, dict):
+                continue
+            if ext.get("code") in ("TOO_MANY_REQUESTS", "TOO_MANY_OPERATIONS"):
+                ms = ext.get("retryAfterMs")
+                delay = max(delay, 1, ms / 1000 if isinstance(ms, (int, float)) else 0)
+        with self._state_lock:
+            self.chat_subscriptions.pop(msg.get("id"), None)
+            if delay:
+                now = time.monotonic()
+                if self._next_subscription <= now + 0.1:
+                    logger.warning("Playerok ограничил подписки на чаты, пауза %.2f с", delay)
+                self._next_subscription = max(self._next_subscription, now + delay)
+
     def _subscribe_chat_message_created(self, chat_id):
+        # Ограничиваем только подписки, не блокируя ping/pong и обработку ошибок.
+        gen = self._ws_gen
+        with self._subscription_lock:
+            with self._state_lock:
+                if self._is_chat_subscribed(chat_id):
+                    return
+                wait = self._next_subscription - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            with self._state_lock:
+                if gen != self._ws_gen or time.monotonic() < self._next_subscription:
+                    return
+                self._next_subscription = time.monotonic() + 0.1
+            self._send_chat_subscription(chat_id)
+
+    def _send_chat_subscription(self, chat_id):
         _uuid = str(uuid.uuid4())
         with self._state_lock:
             self.chat_subscriptions[_uuid] = chat_id
@@ -453,7 +489,12 @@ class EventListener:
         try:
             self._subscribe_chat_updated()
             self._subscribe_user_updated()
-            for chat_ in chats_snapshot:
+            # Не восстанавливаем всю накопленную историю. Другие чаты подключатся по chatUpdated.
+            gen = self._ws_gen
+            recent = sorted(chats_snapshot, key=lambda c: self._msg_timestamp(c.last_message), reverse=True)
+            for chat_ in recent[:24]:
+                if gen != self._ws_gen:
+                    return
                 self._subscribe_chat_message_created(chat_.id)
             caught_up = not lost_at or self._catch_up_messages(lost_at)
         finally:
@@ -475,12 +516,19 @@ class EventListener:
 
             logger.debug(f"WS -> {msg_data}")
 
+            if msg_data.get("type") == "error":
+                if gen is None or gen == self._ws_gen:
+                    self._subscription_error(msg_data)
+                return
             if msg_data["type"] == "connection_ack":
                 if gen is not None and gen != self._ws_gen:
                     return # ack прошлого соединения, пролежавший в очереди
                 self._on_connection_ack()
             else:
-                payload_data = (msg_data.get("payload") or {}).get("data") or {}
+                payload = msg_data.get("payload")
+                if not isinstance(payload, dict):
+                    return
+                payload_data = payload.get("data") or {}
                 
                 if "userUpdated" in payload_data:
                     unread_chats = payload_data["userUpdated"].get("unreadChatsCounter", 0)

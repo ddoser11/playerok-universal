@@ -298,10 +298,21 @@ class FazerStars:
         headers = {"X-API-Key": key or self.api_key}
         if deal_id:
             headers["Idempotency-Key"] = f"playerok-stars-{deal_id}"
-        response = requests.request(
-            method, API_URL + path, headers=headers, json=payload,
-            timeout=(5, 15), allow_redirects=False,
-        )
+
+        def send():
+            return requests.request(
+                method, API_URL + path, headers=headers, json=payload,
+                timeout=(5, 15), allow_redirects=False,
+            )
+
+        try:
+            response = send()
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            if "Idempotency-Key" not in headers:
+                raise
+            logger.warning("Stars %s · %s · повтор через 1 с", deal_id, type(exc).__name__)
+            time.sleep(1)
+            response = send()
         if not 200 <= response.status_code < 300:
             raise ValueError(f"HTTP {response.status_code}")
         result = response.json()

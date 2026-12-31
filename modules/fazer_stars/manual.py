@@ -85,7 +85,7 @@ def record(service, token, order):
 
 
 def send(service, owner, draft):
-    # Резервируем подтверждение до POST. После обрыва связи или рестарта второй POST запрещён.
+    # Резервируем подтверждение до POST. Повторный клик или рестарт не должны запускать новую покупку.
     with closing(sqlite3.connect(service.path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         key = service.api_key
